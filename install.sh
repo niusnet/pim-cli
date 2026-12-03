@@ -6,7 +6,8 @@
 #
 # - Downloads pim-cli to ${XDG_DATA_HOME:-~/.local/share}/pim-cli/app (or uses the clone this script sits in).
 # - Writes the `pim` command to ~/.local/bin.
-# - Installs the agent skill to ~/.claude/skills/pim when Claude Code is present.
+# - Installs the agent skill to ~/.agents/skills/pim and to the skills folder of each installed agent
+#   (Claude Code, Codex, OpenCode, Copilot, Gemini, Cursor, Pi, Factory).
 # Profiles and sign-ins in ${XDG_CONFIG_HOME:-~/.config}/pim-cli are kept on uninstall.
 set -euo pipefail
 
@@ -14,16 +15,31 @@ REPO="niusnet/pim-cli"
 REF="${PIM_CLI_REF:-main}"
 BIN_DIR="$HOME/.local/bin"
 APP_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/pim-cli/app"
-SKILL_DIR="$HOME/.claude/skills/pim"
 CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/pim-cli"
 
 step() { printf 'pim-cli: %s\n' "$*"; }
 
+# Agent skill folders: the shared ~/.agents/skills always, plus each agent whose home folder exists.
+skill_dirs() {
+  echo "$HOME/.agents/skills/pim"
+  for pair in ".claude:.claude/skills" ".codex:.codex/skills" ".config/opencode:.config/opencode/skills" \
+              ".copilot:.copilot/skills" ".gemini:.gemini/skills" ".cursor:.cursor/skills" \
+              ".pi/agent:.pi/agent/skills" ".factory:.factory/skills"; do
+    home_dir="${pair%%:*}"; skills_dir="${pair#*:}"
+    [ -d "$HOME/$home_dir" ] && echo "$HOME/$skills_dir/pim"
+  done
+  return 0
+}
+
+is_our_skill() { [ -f "$1/SKILL.md" ] && grep -q 'github.com/niusnet/pim-cli' "$1/SKILL.md"; }
+
 if [ "${1:-}" = "--uninstall" ]; then
   rm -f "$BIN_DIR/pim"
   rm -rf "$APP_DIR"
-  [ -f "$SKILL_DIR/SKILL.md" ] && rm -rf "$SKILL_DIR"
-  step "removed the command, the downloaded app and the skill."
+  while IFS= read -r dir; do
+    if is_our_skill "$dir"; then rm -rf "$dir"; fi
+  done < <(skill_dirs)
+  step "removed the command, the downloaded app and the agent skills."
   step "profiles and sign-ins are kept in $CONFIG_DIR; delete that folder to remove them."
   exit 0
 fi
@@ -65,11 +81,21 @@ case ":$PATH:" in
   *) step "add $BIN_DIR to your PATH, for example: echo 'export PATH=\"\$HOME/.local/bin:\$PATH\"' >> ~/.bashrc (or ~/.zshrc)" ;;
 esac
 
-# 3. Agent skill for Claude Code.
-if [ -d "$HOME/.claude" ] && [ -f "$source_dir/skills/pim/SKILL.md" ]; then
-  mkdir -p "$SKILL_DIR"
-  cp "$source_dir/skills/pim/SKILL.md" "$SKILL_DIR/SKILL.md"
-  step "agent skill installed to $SKILL_DIR"
+# 3. Agent skill. A different skill named pim is left alone; a symlink is followed as-is.
+if [ -f "$source_dir/skills/pim/SKILL.md" ]; then
+  installed=""
+  while IFS= read -r dir; do
+    if [ -f "$dir/SKILL.md" ] && ! is_our_skill "$dir"; then
+      echo "pim-cli: skipped $dir (another skill named pim is there)" >&2
+      continue
+    fi
+    if [ ! -L "$dir" ]; then
+      mkdir -p "$dir"
+      cp "$source_dir/skills/pim/SKILL.md" "$dir/SKILL.md"
+    fi
+    installed="$installed ~/${dir#"$HOME"/}"
+  done < <(skill_dirs)
+  step "agent skill installed for:$installed"
 fi
 
 # 4. Dependencies.

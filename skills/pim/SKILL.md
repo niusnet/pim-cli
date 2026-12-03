@@ -25,6 +25,7 @@ The user's Microsoft Entra PIM assignments (directory roles, PIM for Groups, Azu
 | Deactivate | `pim deactivate "<name>" -Json` |
 | Configured profiles | `pim profiles -Json` |
 | Identify a tenant (no sign-in) | `pim tenant <e-mail, domain or GUID> -Json` |
+| These instructions (any agent) | `pim guide` |
 
 Names match exactly first, then by substring.
 
@@ -34,7 +35,7 @@ Names match exactly first, then by substring.
 2. `pim tenant <e-mail or domain> -Json` and confirm the tenant name with the user.
 3. `pim init -Profile <short-name> -TenantId <tenant GUID> -Account <e-mail> -Sources entra,groups -Json`
 4. Run the sign-in flow below, then `pim status -Profile <short-name> -Json`.
-5. Ask which items to keep active and save them: `pim init -Profile <short-name> -AutoActivate "<name>","<name>" -Json`.
+5. Ask which items to keep active and save them: `pim init -Profile <short-name> -AutoActivate "<name>,<name>" -Json`.
 
 Suggest `pim setup` instead when the user prefers to answer the questions in their own terminal.
 
@@ -50,15 +51,18 @@ Suggest `pim setup` instead when the user prefers to answer the questions in the
 
 ## Sign-in flow (exit 2 or 3)
 
-The user must complete the sign-in; you only start it and relay the code.
+The user must complete the sign-in; you only start it and relay the code. Two commands, no background process needed:
 
-1. Run `pim login -Profile <name>` **in the background**, writing output to a log file.
-2. Poll the log until it contains `enter the code` (a few seconds).
-3. Immediately show the user `https://login.microsoft.com/device`, the code, and the account. The code is valid for about 15 minutes.
-4. Wait for the background task. `Signed in as ...` with exit 0 means success; retry the original command.
-5. If it ends with exit 2, the code expired: offer a new one. Do not loop.
+1. `pim login -NoWait -Profile <name> -Json` returns at once with `userCode`, `verificationUri` and `expiresAt`.
+2. Immediately show the user the URL, the code and the account. The code is valid for about 15 minutes.
+3. `pim login -Wait -Profile <name> -TimeoutSeconds 90 -Json` waits for the user.
+   - Exit 0 (`Signed in as ...`): retry the original command once.
+   - Exit 2 with `error: LoginPending`: the user has not finished yet; run the same command again (keep the timeout under your tool's command limit).
+   - Exit 2 with another error (code expired or declined): tell the user and offer a new code. Do not loop.
 
-Never run `pim login` or `pim setup` in the foreground without `-Json`: they wait for the user.
+Never run `pim login` (without `-NoWait`/`-Wait`) or `pim setup` without `-Json`: they wait for keyboard input.
+
+Profiles that include the `azure` source also need an Azure CLI sign-in for that tenant; the `-NoWait` message says so. Run `az login --tenant <id> --use-device-code` the same way: start it, relay its code, wait.
 
 ## Output fields
 

@@ -133,7 +133,18 @@ With `-All`, the exit code is the highest one of all profiles.
 
 ## Agents
 
-Agents call commands with `-Json` and branch on the exit code. On exit 2 or 3 they start `pim login` in the background and show the device code to the user. `setup` and `tenant` never wait for input when `-Json` is given. The Claude Code skill is in [`skills/pim/SKILL.md`](skills/pim/SKILL.md); the installer copies it to `~/.claude/skills/pim`.
+`pim` is built to be driven by coding agents (Claude Code, Codex, OpenCode, Copilot, Gemini, Cursor, Pi and others):
+
+- Every command takes `-Json` and returns a stable exit code. With `-Json`, nothing waits for keyboard input.
+- Sign-in works in two steps, so an agent needs no background process:
+
+  ```bash
+  pim login -NoWait -Json                      # returns userCode + verificationUri at once
+  pim login -Wait -TimeoutSeconds 90 -Json     # exit 0 signed in; exit 2 + LoginPending: run it again
+  ```
+
+- The installer copies the skill [`skills/pim/SKILL.md`](skills/pim/SKILL.md) to `~/.agents/skills/pim` and to the skills folder of every agent it finds (`~/.claude`, `~/.codex`, `~/.config/opencode`, `~/.copilot`, `~/.gemini`, `~/.cursor`, `~/.pi/agent`, `~/.factory`).
+- For any other agent, add one line to its instructions file (`AGENTS.md`, `CLAUDE.md`, rules): *"For Microsoft Entra PIM tasks, run `pim guide` and follow it."*
 
 ## Development
 

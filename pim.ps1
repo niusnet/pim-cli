@@ -10,6 +10,7 @@
       tenant      Identify a tenant (id and name) from an e-mail, domain or GUID. No sign-in needed.
       status      List eligible items and their activation state (default).
       login       Device-code sign-in for the profile. Needed whenever the tenant forces a new sign-in.
+                  For agents: `login -NoWait` returns the code at once; `login -Wait [-TimeoutSeconds n]` finishes it.
       activate    Activate eligible items. Without names: profile autoActivate, else all.
       renew       Activate inactive items and re-activate those expiring within the threshold.
       deactivate  Deactivate active items.
@@ -18,6 +19,7 @@
       init        Create or update a profile without prompts.
       logout      Delete the stored Graph sign-in of the profile (-Profile) or of every profile.
       update      Update pim-cli to the latest version.
+      guide       Print the instructions for coding agents.
 
     -Profile <name> selects a profile (default: the configured default). -All runs status/renew/daily on every profile.
     Exit codes: 0 ok, 1 error, 2 sign-in required, 3 MFA required, 4 pending approval.
@@ -33,7 +35,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Position = 0)]
-    [ValidateSet('setup', 'tenant', 'status', 'login', 'activate', 'renew', 'deactivate', 'daily', 'profiles', 'init', 'logout', 'update', 'help')]
+    [ValidateSet('setup', 'tenant', 'status', 'login', 'activate', 'renew', 'deactivate', 'daily', 'profiles', 'init', 'logout', 'update', 'guide', 'help')]
     [string] $Command = 'status',
 
     [Parameter(Position = 1, ValueFromRemainingArguments)]
@@ -51,6 +53,9 @@ param(
     [string[]] $AutoActivate,
     [string] $ClientId,
     [switch] $Default,
+    [switch] $NoWait,
+    [switch] $Wait,
+    [int] $TimeoutSeconds = 0,
     [switch] $Json,
     [switch] $Force
 )
@@ -99,6 +104,31 @@ function Invoke-ProfileCommand {
 
     switch ($Command) {
         'login' {
+            $profileArg = "-Profile $($config.name)"
+            if ($NoWait) {
+                # Agents: get the code now, finish later with `pim login -Wait` (any process).
+                $device = Start-PimPendingLogin -Config $config
+                $who = if ($config.account) { " as $($config.account)" } else { '' }
+                $azureNote = if ('azure' -in @($config.sources)) { ' Azure resource roles also need: az login --tenant ' + $config.tenantId + ' --use-device-code.' } else { '' }
+                return @{
+                    ok              = $true
+                    code            = 0
+                    profile         = $config.name
+                    pending         = $true
+                    userCode        = $device.UserCode
+                    verificationUri = $device.VerificationUri
+                    expiresAt       = $device.ExpiresOn.ToString('o')
+                    message         = "Open $($device.VerificationUri) and enter the code $($device.UserCode) to sign in$who. The code expires at $($device.ExpiresOn.ToLocalTime().ToString('HH:mm')). Then run: pim login -Wait $profileArg.$azureNote"
+                }
+            }
+            if ($Wait) {
+                $done = Complete-PimPendingLogin -Config $config -TimeoutSeconds $TimeoutSeconds
+                if (-not $done) {
+                    return @{ ok = $false; code = 2; profile = $config.name; pending = $true; error = 'LoginPending'; message = "Still waiting for the code to be entered. Run again: pim login -Wait $profileArg" }
+                }
+                $principal = Get-PimPrincipal -Config $config
+                return @{ ok = $true; code = 0; profile = $config.name; account = $principal.Upn; message = "Signed in as $($principal.Upn)." }
+            }
             Connect-Pim -Config $config -Interactive -Force:$Force
             $principal = Get-PimPrincipal -Config $config
             return @{ ok = $true; code = 0; profile = $config.name; account = $principal.Upn; message = "Signed in as $($principal.Upn)." }
@@ -273,6 +303,11 @@ try {
     if ($AutoActivate) { $AutoActivate = ConvertTo-PimList $AutoActivate }
     switch ($Command) {
         'help' { Get-Help $PSCommandPath -Detailed | Out-Host; exit 0 }
+        'guide' {
+            # Instructions for coding agents (the same text as the installed skill).
+            Get-Content -LiteralPath (Join-Path $PSScriptRoot 'skills/pim/SKILL.md') -Raw | Write-Output
+            exit 0
+        }
         'profiles' {
             $root = Read-PimConfigFile
             $rows = foreach ($n in $root.profiles.Keys) {

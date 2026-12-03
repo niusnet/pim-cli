@@ -407,52 +407,69 @@ function Set-PimOwnerOnly {
     }
 }
 
-function Save-PimRefreshToken {
+function Write-PimSecretFile {
     <#
-        Stores the refresh token for the profile.
-        Windows: encrypted with DPAPI for the current user. Linux/macOS: JSON in a file only the owner can read
-        (0600, in a 0700 directory), the same protection the Azure CLI uses for its token cache there.
+        Writes a secret for the current user only.
+        Windows: encrypted with DPAPI. Linux/macOS: a file only the owner can read (0600, in a 0700 directory),
+        the same protection the Azure CLI uses for its token cache there.
     #>
+    param([Parameter(Mandatory)] [string] $Path, [Parameter(Mandatory)] [string] $Text)
+    $dir = Split-Path -Parent $Path
+    if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+    Set-PimOwnerOnly -Path $dir -Directory
+    if ($IsWindows) {
+        ConvertTo-SecureString -String $Text -AsPlainText -Force | ConvertFrom-SecureString | Set-Content -LiteralPath $Path -Encoding ascii
+        return
+    }
+    # Create the file with owner-only permissions before the secret is written.
+    if (-not (Test-Path -LiteralPath $Path)) { [System.IO.File]::WriteAllText($Path, '') }
+    Set-PimOwnerOnly -Path $Path
+    [System.IO.File]::WriteAllText($Path, $Text)
+}
+
+function Read-PimSecretFile {
+    <# Returns the parsed JSON secret, or $null when missing or unreadable. #>
+    param([Parameter(Mandatory)] [string] $Path)
+    if (-not (Test-Path -LiteralPath $Path)) { return $null }
+    try {
+        $raw = (Get-Content -LiteralPath $Path -Raw).Trim()
+        $json = if ($IsWindows) { [System.Net.NetworkCredential]::new('', ($raw | ConvertTo-SecureString)).Password } else { $raw }
+        return $json | ConvertFrom-Json
+    }
+    catch { return $null }
+}
+
+function Save-PimRefreshToken {
     param(
         [Parameter(Mandatory)] [System.Collections.IDictionary] $Config,
         [Parameter(Mandatory)] [string] $RefreshToken
     )
-    $path = Get-PimTokenPath $Config.name
-    $dir = Split-Path -Parent $path
-    if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
-    Set-PimOwnerOnly -Path $dir -Directory
     $payload = @{ tenantId = $Config.tenantId; refreshToken = $RefreshToken; savedAt = [datetime]::UtcNow.ToString('o') } | ConvertTo-Json -Compress
-    if ($IsWindows) {
-        ConvertTo-SecureString -String $payload -AsPlainText -Force | ConvertFrom-SecureString | Set-Content -LiteralPath $path -Encoding ascii
-        return
-    }
-    # Create the file with owner-only permissions before the secret is written.
-    if (-not (Test-Path -LiteralPath $path)) { [System.IO.File]::WriteAllText($path, '') }
-    Set-PimOwnerOnly -Path $path
-    [System.IO.File]::WriteAllText($path, $payload)
+    Write-PimSecretFile -Path (Get-PimTokenPath $Config.name) -Text $payload
 }
 
 function Read-PimRefreshToken {
     <# Returns the stored refresh token for the profile, or $null when missing, unreadable or for another tenant. #>
     param([Parameter(Mandatory)] [System.Collections.IDictionary] $Config)
-    $path = Get-PimTokenPath $Config.name
-    if (-not (Test-Path -LiteralPath $path)) { return $null }
-    try {
-        $raw = (Get-Content -LiteralPath $path -Raw).Trim()
-        $json = if ($IsWindows) { [System.Net.NetworkCredential]::new('', ($raw | ConvertTo-SecureString)).Password } else { $raw }
-        $data = $json | ConvertFrom-Json
-    }
-    catch { return $null }
-    if ($data.tenantId -ne $Config.tenantId) { return $null }
+    $data = Read-PimSecretFile -Path (Get-PimTokenPath $Config.name)
+    if (-not $data -or $data.tenantId -ne $Config.tenantId) { return $null }
     return $data.refreshToken
 }
 
 function Remove-PimRefreshToken {
     param([Parameter(Mandatory)] [string] $ProfileName)
     $script:GraphTokens.Remove($ProfileName)
+    Remove-Item -LiteralPath (Get-PimPendingPath $ProfileName) -ErrorAction SilentlyContinue
     $path = Get-PimTokenPath $ProfileName
     if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Force; return $true }
     return $false
+}
+
+function Get-PimPendingPath {
+    <# Device-code sign-in started with `pim login -NoWait` and not finished yet. #>
+    param([Parameter(Mandatory)] [string] $ProfileName)
+    $dir = Split-Path -Parent (Get-PimTokenPath $ProfileName)
+    return Join-Path $dir "$ProfileName.pending"
 }
 
 function Invoke-PimTokenEndpoint {
@@ -523,8 +540,8 @@ function Get-PimGraphToken {
     return $script:GraphTokens[$Config.name].AccessToken
 }
 
-function Start-PimDeviceLogin {
-    <# Interactive device-code sign-in. The code stays valid for the window Entra ID returns (about 15 minutes). #>
+function New-PimDeviceCode {
+    <# Requests a device code. The code stays valid for the window Entra ID returns (about 15 minutes). #>
     param([Parameter(Mandatory)] [System.Collections.IDictionary] $Config)
     $device = Invoke-PimTokenEndpoint -TenantId $Config.tenantId -Endpoint 'devicecode' -Form @{
         client_id = Get-PimClientId $Config
@@ -533,29 +550,102 @@ function Start-PimDeviceLogin {
     if (Test-PimOAuthError $device) {
         throw [PimException]::new("Device code request failed: $($device.error_description)", $script:ExitCode.Error, 'DeviceCodeFailed')
     }
-    $minutes = [math]::Floor([int] $device.expires_in / 60)
-    Write-Host "[$($Config.name)] $($device.message)"
-    $accountHint = if ($Config.account) { "Sign in as $($Config.account). " } else { '' }
-    Write-Host "[$($Config.name)] ${accountHint}The code expires in $minutes minutes."
+    return [pscustomobject]@{
+        DeviceCode      = $device.device_code
+        UserCode        = $device.user_code
+        VerificationUri = $device.verification_uri
+        Interval        = [math]::Max([int] $device.interval, 1)
+        ExpiresOn       = [datetime]::UtcNow.AddSeconds([int] $device.expires_in)
+        Message         = $device.message
+    }
+}
 
-    $interval = [math]::Max([int] $device.interval, 1)
-    $deadline = [datetime]::UtcNow.AddSeconds([int] $device.expires_in)
+function Wait-PimDeviceLogin {
+    <#
+        Polls the token endpoint until the user finishes the device-code sign-in.
+        Returns $true when signed in, $false when TimeoutSeconds passed while the code is still valid.
+        Throws LoginRequired when the code expired or the user declined.
+    #>
+    param(
+        [Parameter(Mandatory)] [System.Collections.IDictionary] $Config,
+        [Parameter(Mandatory)] [string] $DeviceCode,
+        [Parameter(Mandatory)] [datetime] $ExpiresOn,
+        [int] $Interval = 5,
+        [int] $TimeoutSeconds = 0
+    )
+    $deadline = $ExpiresOn
+    if ($TimeoutSeconds -gt 0 -and [datetime]::UtcNow.AddSeconds($TimeoutSeconds) -lt $deadline) { $deadline = [datetime]::UtcNow.AddSeconds($TimeoutSeconds) }
     while ([datetime]::UtcNow -lt $deadline) {
-        Start-Sleep -Seconds $interval
+        Start-Sleep -Seconds $Interval
         $response = Invoke-PimTokenEndpoint -TenantId $Config.tenantId -Endpoint 'token' -Form @{
             grant_type  = 'urn:ietf:params:oauth:grant-type:device_code'
             client_id   = Get-PimClientId $Config
-            device_code = $device.device_code
+            device_code = $DeviceCode
         }
         if (-not (Test-PimOAuthError $response)) {
             Set-PimGraphToken -Config $Config -Response $response
-            return
+            return $true
         }
         if ($response.error -eq 'authorization_pending') { continue }
-        if ($response.error -eq 'slow_down') { $interval += 5; continue }
+        if ($response.error -eq 'slow_down') { $Interval += 5; continue }
         throw [PimException]::new("Sign-in failed ($($response.error)): $($response.error_description)", $script:ExitCode.LoginRequired, 'LoginRequired')
     }
+    if ([datetime]::UtcNow -lt $ExpiresOn) { return $false }
     throw [PimException]::new("The sign-in code expired. Run: pim login -Profile $($Config.name)", $script:ExitCode.LoginRequired, 'LoginRequired')
+}
+
+function Start-PimDeviceLogin {
+    <# Interactive device-code sign-in in the foreground. #>
+    param([Parameter(Mandatory)] [System.Collections.IDictionary] $Config)
+    $device = New-PimDeviceCode -Config $Config
+    $minutes = [math]::Floor(($device.ExpiresOn - [datetime]::UtcNow).TotalMinutes)
+    Write-Host "[$($Config.name)] $($device.Message)"
+    $accountHint = if ($Config.account) { "Sign in as $($Config.account). " } else { '' }
+    Write-Host "[$($Config.name)] ${accountHint}The code expires in $minutes minutes."
+    Wait-PimDeviceLogin -Config $Config -DeviceCode $device.DeviceCode -ExpiresOn $device.ExpiresOn -Interval $device.Interval | Out-Null
+}
+
+function Start-PimPendingLogin {
+    <#
+        Agent-friendly first half of the sign-in: returns the code at once and keeps the device code
+        (stored like the refresh token) so `Complete-PimPendingLogin` can finish it from another process.
+    #>
+    param([Parameter(Mandatory)] [System.Collections.IDictionary] $Config)
+    $device = New-PimDeviceCode -Config $Config
+    $pending = @{
+        tenantId   = $Config.tenantId
+        deviceCode = $device.DeviceCode
+        interval   = $device.Interval
+        expiresOn  = $device.ExpiresOn.ToString('o')
+    } | ConvertTo-Json -Compress
+    Write-PimSecretFile -Path (Get-PimPendingPath $Config.name) -Text $pending
+    return $device | Select-Object UserCode, VerificationUri, ExpiresOn
+}
+
+function Complete-PimPendingLogin {
+    <# Second half: waits up to TimeoutSeconds for the user. Returns $true when signed in, $false when still waiting. #>
+    param(
+        [Parameter(Mandatory)] [System.Collections.IDictionary] $Config,
+        [int] $TimeoutSeconds = 0
+    )
+    $path = Get-PimPendingPath $Config.name
+    $pending = Read-PimSecretFile -Path $path
+    if (-not $pending -or $pending.tenantId -ne $Config.tenantId) {
+        throw [PimException]::new("No sign-in is waiting for profile '$($Config.name)'. Run: pim login -NoWait -Profile $($Config.name)", $script:ExitCode.LoginRequired, 'NoPendingLogin')
+    }
+    $expiresOn = ([datetimeoffset] $pending.expiresOn).UtcDateTime
+    try {
+        $done = Wait-PimDeviceLogin -Config $Config -DeviceCode $pending.deviceCode -ExpiresOn $expiresOn -Interval ([int] $pending.interval) -TimeoutSeconds $TimeoutSeconds
+    }
+    catch {
+        Remove-Item -LiteralPath $path -ErrorAction SilentlyContinue
+        throw
+    }
+    if ($done) {
+        Remove-Item -LiteralPath $path -ErrorAction SilentlyContinue
+        $script:GraphProfile = $Config
+    }
+    return $done
 }
 
 function Invoke-PimGraph {

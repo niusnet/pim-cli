@@ -12,7 +12,8 @@
     What it does:
     - Downloads the latest pim-cli into %LOCALAPPDATA%\pim-cli\app. When run from a git clone, the clone is used instead.
     - Writes `pim.cmd` (PowerShell/cmd) and `pim` (Git Bash) to ~/.local/bin and adds that folder to the user PATH.
-    - Installs the agent skill to ~/.claude/skills/pim when Claude Code is present.
+    - Installs the agent skill to ~/.agents/skills/pim and to the skills folder of each installed agent
+      (Claude Code, Codex, OpenCode, Copilot, Gemini, Cursor, Pi, Factory).
     - With -LogonTask, registers a scheduled task that runs `pim daily -All` one minute after logon.
     - With -Uninstall, removes all of the above. Profiles and sign-ins in %APPDATA%\pim-cli are kept.
 
@@ -31,8 +32,31 @@ $ErrorActionPreference = 'Stop'
 $repo = 'niusnet/pim-cli'
 $binDir = Join-Path $HOME '.local\bin'
 $appDir = Join-Path $env:LOCALAPPDATA 'pim-cli\app'
-$skillDir = Join-Path $HOME '.claude\skills\pim'
 $taskName = 'pim-cli daily'
+
+# Agent skill folders: the shared ~/.agents/skills always, plus each agent whose home folder exists.
+$skillTargets = @(
+    @{ Home = $null; Dir = '.agents\skills' }
+    @{ Home = '.claude'; Dir = '.claude\skills' }
+    @{ Home = '.codex'; Dir = '.codex\skills' }
+    @{ Home = '.config\opencode'; Dir = '.config\opencode\skills' }
+    @{ Home = '.copilot'; Dir = '.copilot\skills' }
+    @{ Home = '.gemini'; Dir = '.gemini\skills' }
+    @{ Home = '.cursor'; Dir = '.cursor\skills' }
+    @{ Home = '.pi\agent'; Dir = '.pi\agent\skills' }
+    @{ Home = '.factory'; Dir = '.factory\skills' }
+)
+
+function Get-SkillDirs {
+    foreach ($t in $skillTargets) {
+        if (-not $t.Home -or (Test-Path -LiteralPath (Join-Path $HOME $t.Home))) { Join-Path (Join-Path $HOME $t.Dir) 'pim' }
+    }
+}
+
+function Test-OurSkill([string] $Dir) {
+    $file = Join-Path $Dir 'SKILL.md'
+    return (Test-Path -LiteralPath $file) -and ((Get-Content -LiteralPath $file -Raw) -match 'github\.com/niusnet/pim-cli')
+}
 
 function Write-Step([string] $Text) { Write-Host "pim-cli: $Text" }
 
@@ -40,8 +64,8 @@ if ($Uninstall) {
     Remove-Item -LiteralPath (Join-Path $binDir 'pim.cmd'), (Join-Path $binDir 'pim') -ErrorAction SilentlyContinue
     Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
     if (Test-Path -LiteralPath $appDir) { Remove-Item -LiteralPath $appDir -Recurse -Force }
-    if (Test-Path -LiteralPath (Join-Path $skillDir 'SKILL.md')) { Remove-Item -LiteralPath $skillDir -Recurse -Force }
-    Write-Step 'removed the command, the logon task, the downloaded app and the skill.'
+    foreach ($dir in Get-SkillDirs) { if (Test-OurSkill $dir) { Remove-Item -LiteralPath $dir -Recurse -Force } }
+    Write-Step 'removed the command, the logon task, the downloaded app and the agent skills.'
     Write-Step "profiles and sign-ins are kept in $(Join-Path $env:APPDATA 'pim-cli'); delete that folder to remove them."
     return
 }
@@ -93,12 +117,22 @@ if (-not $NoPath) {
     if (-not (($env:Path -split ';') | Where-Object { $_.TrimEnd('\') -ieq $binDir })) { $env:Path = "$env:Path;$binDir" }
 }
 
-# 4. Agent skill for Claude Code.
+# 4. Agent skill. Copies, not links: links need extra rights on Windows. A different skill named pim is left alone.
 $skillSource = Join-Path $source 'skills\pim\SKILL.md'
-if (-not $NoSkill -and (Test-Path -LiteralPath (Join-Path $HOME '.claude')) -and (Test-Path -LiteralPath $skillSource)) {
-    if (-not (Test-Path -LiteralPath $skillDir)) { New-Item -ItemType Directory -Path $skillDir -Force | Out-Null }
-    Copy-Item -LiteralPath $skillSource -Destination (Join-Path $skillDir 'SKILL.md') -Force
-    Write-Step "agent skill installed to $skillDir"
+if (-not $NoSkill -and (Test-Path -LiteralPath $skillSource)) {
+    $installed = @()
+    foreach ($dir in Get-SkillDirs) {
+        if ((Test-Path -LiteralPath (Join-Path $dir 'SKILL.md')) -and -not (Test-OurSkill $dir)) {
+            Write-Warning "skipped $dir (another skill named pim is there)"
+            continue
+        }
+        $item = Get-Item -LiteralPath $dir -ErrorAction SilentlyContinue
+        if ($item -and $item.LinkType) { $installed += $dir; continue }   # a link to a copy we already manage
+        if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+        Copy-Item -LiteralPath $skillSource -Destination (Join-Path $dir 'SKILL.md') -Force
+        $installed += $dir
+    }
+    Write-Step "agent skill installed for: $((@($installed) | ForEach-Object { $_.Replace($HOME, '~') }) -join ', ')"
 }
 
 # 5. Dependencies.

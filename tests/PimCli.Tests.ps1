@@ -530,3 +530,66 @@ Describe 'List arguments' {
         ConvertTo-PimList @('Global Reader, Azure Admins') | Should -Be @('Global Reader', 'Azure Admins')
     }
 }
+
+Describe 'Agent sign-in in two steps (login -NoWait / -Wait)' {
+    BeforeEach {
+        $script:tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) "pim-cli-test-$([guid]::NewGuid())"
+        New-Item -ItemType Directory -Path $tmpDir | Out-Null
+        $env:PIM_CLI_CONFIG = Join-Path $tmpDir 'config.json'
+        $script:cfg = @{ name = 'demo'; tenantId = 'tenant-a'; account = 'user@contoso.com' }
+        InModuleScope PimCli { $script:GraphTokens = @{}; $script:GraphProfile = $null }
+        Mock -ModuleName PimCli Start-Sleep { [System.Threading.Thread]::Sleep(200) }
+        $script:tokenReply = 'authorization_pending'
+        Mock -ModuleName PimCli Invoke-PimTokenEndpoint {
+            if ($Endpoint -eq 'devicecode') {
+                return [pscustomobject]@{ device_code = 'dev-123'; user_code = 'ABCD1234'; verification_uri = 'https://login.microsoft.com/device'; interval = 1; expires_in = 900; message = 'enter the code ABCD1234' }
+            }
+            switch ($script:tokenReply) {
+                'ok' { [pscustomobject]@{ access_token = 'at'; expires_in = 3600; refresh_token = 'rt-from-device' } }
+                'expired' { [pscustomobject]@{ error = 'expired_token'; error_description = 'AADSTS70020: expired' } }
+                default { [pscustomobject]@{ error = 'authorization_pending'; error_description = 'pending' } }
+            }
+        }
+    }
+    AfterEach {
+        Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
+        Remove-Item Env:PIM_CLI_CONFIG -ErrorAction SilentlyContinue
+    }
+    It 'returns the code at once and keeps the pending sign-in protected on disk' {
+        $d = Start-PimPendingLogin -Config $cfg
+        $d.UserCode | Should -Be 'ABCD1234'
+        $d.VerificationUri | Should -Be 'https://login.microsoft.com/device'
+        $path = Get-PimPendingPath 'demo'
+        Test-Path $path | Should -BeTrue
+        if ($IsWindows) { Get-Content -Raw $path | Should -Not -Match 'dev-123' }
+        Should -Invoke -ModuleName PimCli Invoke-PimTokenEndpoint -Times 0 -Exactly -ParameterFilter { $Endpoint -eq 'token' }
+    }
+    It 'finishes the sign-in later, stores the refresh token and clears the pending file' {
+        Start-PimPendingLogin -Config $cfg | Out-Null
+        $script:tokenReply = 'ok'
+        Complete-PimPendingLogin -Config $cfg -TimeoutSeconds 30 | Should -BeTrue
+        Read-PimRefreshToken -Config $cfg | Should -Be 'rt-from-device'
+        Test-Path (Get-PimPendingPath 'demo') | Should -BeFalse
+    }
+    It 'returns false and keeps the pending sign-in when the user has not finished' {
+        Start-PimPendingLogin -Config $cfg | Out-Null
+        Complete-PimPendingLogin -Config $cfg -TimeoutSeconds 1 | Should -BeFalse
+        Test-Path (Get-PimPendingPath 'demo') | Should -BeTrue
+    }
+    It 'clears the pending sign-in and requires a new one when the code expired' {
+        Start-PimPendingLogin -Config $cfg | Out-Null
+        $script:tokenReply = 'expired'
+        $err = { Complete-PimPendingLogin -Config $cfg -TimeoutSeconds 30 } | Should -Throw -PassThru
+        $err.Exception.ExitCode | Should -Be 2
+        Test-Path (Get-PimPendingPath 'demo') | Should -BeFalse
+    }
+    It 'fails clearly when no sign-in was started' {
+        $err = { Complete-PimPendingLogin -Config $cfg } | Should -Throw -PassThru
+        $err.Exception.Code | Should -Be 'NoPendingLogin'
+    }
+    It 'logout also clears a pending sign-in' {
+        Start-PimPendingLogin -Config $cfg | Out-Null
+        Remove-PimRefreshToken -ProfileName 'demo' | Out-Null
+        Test-Path (Get-PimPendingPath 'demo') | Should -BeFalse
+    }
+}
