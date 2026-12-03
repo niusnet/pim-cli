@@ -8,29 +8,52 @@ It covers the three kinds of PIM assignment:
 - PIM for Groups (for example a group that grants Azure access)
 - Azure resource roles on management groups, subscriptions and resources
 
-Windows only for now (the sign-in is stored with Windows DPAPI).
+Runs on Windows, Linux and macOS (PowerShell 7.2+).
 
 ## Install
 
-Run in PowerShell (5.1 or 7):
+**Windows** (PowerShell 5.1 or 7):
 
 ```powershell
 irm https://raw.githubusercontent.com/niusnet/pim-cli/main/install.ps1 | iex
 ```
 
-This downloads pim-cli to `%LOCALAPPDATA%\pim-cli\app`, adds the `pim` command to your PATH (`~/.local/bin`) and, when Claude Code is installed, adds the agent skill. Open a new terminal afterwards.
+**Linux and macOS**:
 
-`pim` needs PowerShell 7.2+ (`winget install --id Microsoft.PowerShell -e`). The Azure CLI is only needed for Azure resource roles.
+```bash
+curl -fsSL https://raw.githubusercontent.com/niusnet/pim-cli/main/install.sh | bash
+```
+
+The installer downloads pim-cli, adds the `pim` command to `~/.local/bin` and, when Claude Code is installed, adds the agent skill. On Windows it also adds `~/.local/bin` to your user PATH; on Linux and macOS it tells you when that folder is missing from PATH. Open a new terminal afterwards.
+
+Requirements:
+
+- PowerShell 7.2+: `winget install --id Microsoft.PowerShell -e` (Windows), `brew install --cask powershell` (macOS), or the [Linux packages](https://learn.microsoft.com/powershell/scripting/install/installing-powershell-on-linux).
+- Azure CLI, only for Azure resource roles.
 
 Installer options:
 
 ```powershell
+# Windows
 $install = [scriptblock]::Create((irm https://raw.githubusercontent.com/niusnet/pim-cli/main/install.ps1))
 & $install -LogonTask    # also run "pim daily -All" one minute after you sign in to Windows
 & $install -Uninstall    # remove everything except your profiles and sign-ins
 ```
 
+```bash
+# Linux / macOS
+curl -fsSL https://raw.githubusercontent.com/niusnet/pim-cli/main/install.sh | bash -s -- --uninstall
+```
+
 Update later with `pim update`.
+
+| | Windows | Linux / macOS |
+|---|---|---|
+| App | `%LOCALAPPDATA%\pim-cli\app` | `~/.local/share/pim-cli/app` |
+| Profiles | `%APPDATA%\pim-cli\config.json` | `~/.config/pim-cli/config.json` |
+| Sign-ins | `%APPDATA%\pim-cli\tokens` (DPAPI) | `~/.config/pim-cli/tokens` (mode 0600) |
+
+`PIM_CLI_CONFIG` overrides the profiles file; sign-ins are kept next to it. `XDG_CONFIG_HOME` and `XDG_DATA_HOME` are honoured.
 
 ## Set up a tenant
 
@@ -70,7 +93,7 @@ Many tenants require a new sign-in every day. When that happens, commands stop w
 
 ## Profiles
 
-Profiles live in `%APPDATA%\pim-cli\config.json` (override with `PIM_CLI_CONFIG`). `pim setup` writes them; `pim init` does the same without prompts:
+`pim setup` writes profiles; `pim init` does the same without prompts:
 
 ```powershell
 pim init -Profile contoso -TenantId contoso.com -Account me@contoso.com -Sources entra,groups -AutoActivate "Global Reader" -Default
@@ -90,7 +113,7 @@ pim profiles
 
 ## Sign-in
 
-`pim` signs in with the OAuth device-code flow against the tenant of the profile, using the Microsoft Graph Command Line Tools public client (`14d82eec-204b-4c2f-b7e8-296a70dab67e`, the same app as Microsoft Graph PowerShell). The refresh token is stored per profile in `%APPDATA%\pim-cli\tokens`, encrypted with DPAPI for the current Windows user, so it never leaves the machine. Other commands refresh it silently over HTTP and fail fast instead of prompting.
+`pim` signs in with the OAuth device-code flow against the tenant of the profile, using the Microsoft Graph Command Line Tools public client (`14d82eec-204b-4c2f-b7e8-296a70dab67e`, the same app as Microsoft Graph PowerShell). The refresh token is stored per profile and never leaves the machine: encrypted with DPAPI for the current user on Windows, and in a file only your user can read (mode 0600) on Linux and macOS, the same protection the Azure CLI uses there. Other commands refresh it silently over HTTP and fail fast instead of prompting.
 
 The first sign-in asks for consent to these delegated permissions: `RoleEligibilitySchedule.Read.Directory`, `RoleAssignmentSchedule.ReadWrite.Directory`, `PrivilegedEligibilitySchedule.Read.AzureADGroup`, `PrivilegedAssignmentSchedule.ReadWrite.AzureADGroup`. Some need admin consent. If your tenant blocks the Graph Command Line Tools app, register your own public client app with those permissions and set it with `pim init -Profile x -ClientId <app-id>`.
 
@@ -116,7 +139,8 @@ Agents call commands with `-Json` and branch on the exit code. On exit 2 or 3 th
 
 ```powershell
 git clone https://github.com/niusnet/pim-cli.git
-pwsh -File .\pim-cli\install.ps1          # the command then points at the clone; pim update runs git pull
+pwsh -File .\pim-cli\install.ps1          # Windows: the command then points at the clone; pim update runs git pull
+bash ./pim-cli/install.sh                  # Linux / macOS
 pwsh -NoProfile -Command 'Import-Module Pester -MinimumVersion 5.6; Invoke-Pester .\pim-cli\tests'
 ```
 

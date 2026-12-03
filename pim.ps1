@@ -46,7 +46,8 @@ param(
     [int] $ThresholdMinutes,
     [string] $TenantId,
     [string] $Account,
-    [ValidateSet('entra', 'groups', 'azure')] [string[]] $Sources,
+    # Lists also accept one comma-separated string: the pim shims call pwsh -File, which does not parse arrays.
+    [string[]] $Sources,
     [string[]] $AutoActivate,
     [string] $ClientId,
     [switch] $Default,
@@ -137,6 +138,7 @@ function Invoke-ProfileCommand {
 }
 
 $script:InstallerUrl = 'https://raw.githubusercontent.com/niusnet/pim-cli/main/install.ps1'
+$script:InstallerShUrl = 'https://raw.githubusercontent.com/niusnet/pim-cli/main/install.sh'
 
 function Read-PimValue {
     <# Prompts the user. With -Json (agents) it fails instead, so automation never blocks on input. #>
@@ -250,8 +252,14 @@ function Invoke-PimUpdate {
         if ($LASTEXITCODE -ne 0) { throw "git pull failed in $PSScriptRoot." }
         return @{ ok = $true; code = 0; message = "Updated the git clone at $PSScriptRoot." }
     }
-    $installer = Invoke-RestMethod -Uri $script:InstallerUrl -TimeoutSec 60 -ErrorAction Stop
-    & ([scriptblock]::Create($installer))
+    if ($IsWindows) {
+        $installer = Invoke-RestMethod -Uri $script:InstallerUrl -TimeoutSec 60 -ErrorAction Stop
+        & ([scriptblock]::Create($installer))
+    }
+    else {
+        & bash -c "curl -fsSL '$script:InstallerShUrl' | bash"
+        if ($LASTEXITCODE -ne 0) { throw 'The installer failed.' }
+    }
     return @{ ok = $true; code = 0; message = 'pim-cli updated to the latest version.' }
 }
 
@@ -261,6 +269,8 @@ $script:ThresholdGiven = $PSBoundParameters.ContainsKey('ThresholdMinutes')
 
 $results = [System.Collections.Generic.List[object]]::new()
 try {
+    if ($Sources) { $Sources = ConvertTo-PimSourceList $Sources }
+    if ($AutoActivate) { $AutoActivate = ConvertTo-PimList $AutoActivate }
     switch ($Command) {
         'help' { Get-Help $PSCommandPath -Detailed | Out-Host; exit 0 }
         'profiles' {

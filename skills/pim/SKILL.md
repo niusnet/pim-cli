@@ -5,14 +5,14 @@ description: "Trigger: PIM, activar PIM, renovar PIM, Privileged Identity Manage
 
 # PIM activation with the `pim` CLI
 
-The user's Microsoft Entra PIM assignments (directory roles, PIM for Groups, Azure resource roles) are managed with the `pim` command (https://github.com/niusnet/pim-cli). It is on PATH in PowerShell, cmd and Git Bash.
+The user's Microsoft Entra PIM assignments (directory roles, PIM for Groups, Azure resource roles) are managed with the `pim` command (https://github.com/niusnet/pim-cli). It is on PATH on Windows, Linux and macOS.
 
 ## Rules
 
 - Always pass `-Json` and read the result from stdout. Branch on the process exit code.
 - Activating or deactivating is a privileged action: do it only when the user asked for it in this conversation.
 - `status`, `tenant` and `renew` are safe to run whenever the user asks about or needs PIM access. `renew` only activates the profile's `autoActivate` items and skips items with more than the threshold left.
-- Never print, read or copy the files in `%APPDATA%\pim-cli\tokens`.
+- Never print, read or copy the stored sign-ins (the `tokens` folder next to the profiles file).
 - Never run `az logout`; it signs out other tenants.
 
 ## Commands

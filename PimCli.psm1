@@ -63,7 +63,10 @@ class PimException : System.Exception {
 
 function Get-PimConfigPath {
     if ($env:PIM_CLI_CONFIG) { return $env:PIM_CLI_CONFIG }
-    return Join-Path $env:APPDATA 'pim-cli\config.json'
+    if ($IsWindows) { return Join-Path $env:APPDATA 'pim-cli\config.json' }
+    # Linux and macOS: XDG config directory.
+    $base = if ($env:XDG_CONFIG_HOME) { $env:XDG_CONFIG_HOME } else { Join-Path $HOME '.config' }
+    return Join-Path (Join-Path $base 'pim-cli') 'config.json'
 }
 
 function Get-PimProfileDefaults {
@@ -378,7 +381,7 @@ function Test-PimGraphSources {
     return [bool] (@($Config.sources) | Where-Object { $_ -in 'entra', 'groups' })
 }
 
-#region Graph session (OAuth device code + DPAPI refresh token per profile)
+#region Graph session (OAuth device code + refresh token per profile: DPAPI on Windows, owner-only file elsewhere)
 
 function Get-PimTokenPath {
     param([Parameter(Mandatory)] [string] $ProfileName)
@@ -391,8 +394,25 @@ function Get-PimGraphScopeString {
     return $scopes -join ' '
 }
 
+function Set-PimOwnerOnly {
+    <# Linux/macOS: restricts a file or directory to the current user (0600 / 0700). #>
+    param([Parameter(Mandatory)] [string] $Path, [switch] $Directory)
+    if ($IsWindows) { return }
+    $mode = if ($Directory) { 'UserRead, UserWrite, UserExecute' } else { 'UserRead, UserWrite' }
+    try { [System.IO.File]::SetUnixFileMode($Path, [System.IO.UnixFileMode] $mode) }
+    catch {
+        # PowerShell 7.2 runs on .NET 6, which has no SetUnixFileMode.
+        & chmod $(if ($Directory) { '700' } else { '600' }) $Path
+        if ($LASTEXITCODE -ne 0) { throw "Could not restrict permissions on $Path." }
+    }
+}
+
 function Save-PimRefreshToken {
-    <# Stores the refresh token encrypted with Windows DPAPI (current user only). #>
+    <#
+        Stores the refresh token for the profile.
+        Windows: encrypted with DPAPI for the current user. Linux/macOS: JSON in a file only the owner can read
+        (0600, in a 0700 directory), the same protection the Azure CLI uses for its token cache there.
+    #>
     param(
         [Parameter(Mandatory)] [System.Collections.IDictionary] $Config,
         [Parameter(Mandatory)] [string] $RefreshToken
@@ -400,8 +420,16 @@ function Save-PimRefreshToken {
     $path = Get-PimTokenPath $Config.name
     $dir = Split-Path -Parent $path
     if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+    Set-PimOwnerOnly -Path $dir -Directory
     $payload = @{ tenantId = $Config.tenantId; refreshToken = $RefreshToken; savedAt = [datetime]::UtcNow.ToString('o') } | ConvertTo-Json -Compress
-    ConvertTo-SecureString -String $payload -AsPlainText -Force | ConvertFrom-SecureString | Set-Content -LiteralPath $path -Encoding ascii
+    if ($IsWindows) {
+        ConvertTo-SecureString -String $payload -AsPlainText -Force | ConvertFrom-SecureString | Set-Content -LiteralPath $path -Encoding ascii
+        return
+    }
+    # Create the file with owner-only permissions before the secret is written.
+    if (-not (Test-Path -LiteralPath $path)) { [System.IO.File]::WriteAllText($path, '') }
+    Set-PimOwnerOnly -Path $path
+    [System.IO.File]::WriteAllText($path, $payload)
 }
 
 function Read-PimRefreshToken {
@@ -410,8 +438,9 @@ function Read-PimRefreshToken {
     $path = Get-PimTokenPath $Config.name
     if (-not (Test-Path -LiteralPath $path)) { return $null }
     try {
-        $secure = (Get-Content -LiteralPath $path -Raw).Trim() | ConvertTo-SecureString
-        $data = [System.Net.NetworkCredential]::new('', $secure).Password | ConvertFrom-Json
+        $raw = (Get-Content -LiteralPath $path -Raw).Trim()
+        $json = if ($IsWindows) { [System.Net.NetworkCredential]::new('', ($raw | ConvertTo-SecureString)).Password } else { $raw }
+        $data = $json | ConvertFrom-Json
     }
     catch { return $null }
     if ($data.tenantId -ne $Config.tenantId) { return $null }
@@ -871,6 +900,20 @@ function Invoke-PimRenew {
 #endregion
 
 #region Tenant discovery and setup helpers
+
+function ConvertTo-PimList {
+    <# Splits comma-separated values ("a,b" or "a","b") into a clean list. #>
+    param([string[]] $Values)
+    return @($Values | ForEach-Object { "$_" -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+}
+
+function ConvertTo-PimSourceList {
+    param([string[]] $Values)
+    $list = @(ConvertTo-PimList $Values | ForEach-Object { $_.ToLowerInvariant() } | Select-Object -Unique)
+    $invalid = @($list | Where-Object { $_ -notin $script:AllSources })
+    if ($invalid) { throw "Unknown source '$($invalid -join ', ')'. Use: $($script:AllSources -join ', ')." }
+    return $list
+}
 
 function Get-PimClientId {
     param([System.Collections.IDictionary] $Config)

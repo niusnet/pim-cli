@@ -348,10 +348,19 @@ Describe 'Graph token store' {
         Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
         Remove-Item Env:PIM_CLI_CONFIG -ErrorAction SilentlyContinue
     }
-    It 'round-trips the refresh token encrypted on disk' {
+    It 'round-trips the refresh token' {
+        Save-PimRefreshToken -Config $cfg -RefreshToken 'rt-secret-value'
+        Read-PimRefreshToken -Config $cfg | Should -Be 'rt-secret-value'
+    }
+    It 'encrypts the token with DPAPI on Windows' -Skip:(-not $IsWindows) {
         Save-PimRefreshToken -Config $cfg -RefreshToken 'rt-secret-value'
         Get-Content -Raw (Get-PimTokenPath 'demo') | Should -Not -Match 'rt-secret-value'
-        Read-PimRefreshToken -Config $cfg | Should -Be 'rt-secret-value'
+    }
+    It 'restricts the token file and folder to the owner on Linux and macOS' -Skip:$IsWindows {
+        Save-PimRefreshToken -Config $cfg -RefreshToken 'rt-secret-value'
+        $file = Get-PimTokenPath 'demo'
+        [System.IO.File]::GetUnixFileMode($file) | Should -Be ([System.IO.UnixFileMode] 'UserRead, UserWrite')
+        [System.IO.File]::GetUnixFileMode((Split-Path -Parent $file)) | Should -Be ([System.IO.UnixFileMode] 'UserRead, UserWrite, UserExecute')
     }
     It 'ignores a stored token that belongs to another tenant' {
         Save-PimRefreshToken -Config $cfg -RefreshToken 'rt'
@@ -481,5 +490,43 @@ Describe 'Setup helpers' {
             Find-PimProfileByTenant -TenantId 'tenant-a' -Account 'other@contoso.com' | Should -BeNullOrEmpty
             Find-PimProfileByTenant -TenantId 'tenant-b' | Should -BeNullOrEmpty
         }
+    }
+}
+
+Describe 'Config location' {
+    BeforeEach { $script:saved = $env:PIM_CLI_CONFIG; Remove-Item Env:PIM_CLI_CONFIG -ErrorAction SilentlyContinue }
+    AfterEach { if ($saved) { $env:PIM_CLI_CONFIG = $saved } }
+    It 'uses APPDATA on Windows' -Skip:(-not $IsWindows) {
+        Get-PimConfigPath | Should -Be (Join-Path $env:APPDATA 'pim-cli\config.json')
+    }
+    It 'uses the XDG config folder on Linux and macOS' -Skip:$IsWindows {
+        $old = $env:XDG_CONFIG_HOME
+        try {
+            $env:XDG_CONFIG_HOME = '/tmp/xdg-test'
+            Get-PimConfigPath | Should -Be '/tmp/xdg-test/pim-cli/config.json'
+            Remove-Item Env:XDG_CONFIG_HOME
+            Get-PimConfigPath | Should -Be (Join-Path $HOME '.config/pim-cli/config.json')
+        }
+        finally { if ($old) { $env:XDG_CONFIG_HOME = $old } }
+    }
+    It 'honours PIM_CLI_CONFIG everywhere' {
+        $env:PIM_CLI_CONFIG = 'custom.json'
+        Get-PimConfigPath | Should -Be 'custom.json'
+        Remove-Item Env:PIM_CLI_CONFIG
+    }
+}
+
+Describe 'List arguments' {
+    It 'splits a single comma-separated string (pwsh -File passes arrays that way)' {
+        ConvertTo-PimSourceList @('entra,groups') | Should -Be @('entra', 'groups')
+    }
+    It 'accepts real arrays, spaces, case and duplicates' {
+        ConvertTo-PimSourceList @('Entra', ' groups ', 'entra') | Should -Be @('entra', 'groups')
+    }
+    It 'rejects unknown sources' {
+        { ConvertTo-PimSourceList @('entra,teams') } | Should -Throw -ExpectedMessage "*Unknown source 'teams'*"
+    }
+    It 'splits item names' {
+        ConvertTo-PimList @('Global Reader, Azure Admins') | Should -Be @('Global Reader', 'Azure Admins')
     }
 }
