@@ -17,6 +17,16 @@ BeforeAll {
         $out = & pwsh -NoProfile -File (Join-Path $Root 'pim.ps1') @Arguments 2>&1
         return [pscustomobject]@{ Output = ($out | Out-String).Trim(); ExitCode = $LASTEXITCODE }
     }
+
+    function Get-FakeManyResults {
+        <# Stands in for Invoke-PimGetMany: answers each request with $Answer (given the Uri), capturing throws as Error text. #>
+        param([object[]] $Requests, [scriptblock] $Answer)
+        , @(foreach ($r in $Requests) {
+                $result = [pscustomobject]@{ Uri = $r.Uri; Response = $null; Error = $null }
+                try { $result.Response = & $Answer $r.Uri } catch { $result.Error = "$_" }
+                $result
+            })
+    }
 }
 
 AfterAll {
@@ -321,28 +331,34 @@ Describe 'Pending approval requests' {
     }
     It 'lists Azure requests made by the user that wait for approval' {
         Mock -ModuleName PimCli Get-PimAzureScopes { , @('', '/subscriptions/s1') }
-        Mock -ModuleName PimCli Invoke-PimArm {
-            $pending = [pscustomobject]@{ id = '/subscriptions/s1/providers/Microsoft.Authorization/roleAssignmentScheduleRequests/r1'; name = 'r1'; properties = [pscustomobject]@{
-                    status = 'PendingApproval'; expandedProperties = [pscustomobject]@{ roleDefinition = [pscustomobject]@{ displayName = 'Owner' }; scope = [pscustomobject]@{ displayName = 'Prod' } } } }
-            $done = [pscustomobject]@{ id = 'x/r2'; name = 'r2'; properties = [pscustomobject]@{ status = 'Provisioned' } }
-            [pscustomobject]@{ value = @($pending, $done) }
-        }
+        Mock -ModuleName PimCli Invoke-PimGetMany { Get-FakeManyResults $Requests { param($Uri)
+                $pending = [pscustomobject]@{ id = '/subscriptions/s1/providers/Microsoft.Authorization/roleAssignmentScheduleRequests/r1'; name = 'r1'; properties = [pscustomobject]@{
+                        status = 'PendingApproval'; expandedProperties = [pscustomobject]@{ roleDefinition = [pscustomobject]@{ displayName = 'Owner' }; scope = [pscustomobject]@{ displayName = 'Prod' } } } }
+                $done = [pscustomobject]@{ id = 'x/r2'; name = 'r2'; properties = [pscustomobject]@{ status = 'Provisioned' } }
+                [pscustomobject]@{ value = @($pending, $done) }
+            } }
         $r = Get-PimPendingRequests -Config @{ tenantId = 't'; sources = @('azure') }
         $r.Requests | Should -HaveCount 1
         $r.Requests[0].Name | Should -Be 'Owner @ Prod'
         $r.Requests[0].CancelUri | Should -Be '/subscriptions/s1/providers/Microsoft.Authorization/roleAssignmentScheduleRequests/r1/cancel?api-version=2020-10-01'
-        Should -Invoke -ModuleName PimCli Invoke-PimArm -ParameterFilter { $Uri -like '*asRequestor()*' }
+        Should -Invoke -ModuleName PimCli Invoke-PimGetMany -Times 1 -Exactly -ParameterFilter { @($Requests | Where-Object { $_.Uri -like '*asRequestor()*' }).Count -eq 2 }
     }
     It 'skips Azure scopes the user cannot read, such as the tenant root, without a warning' {
         Mock -ModuleName PimCli Get-PimAzureScopes { , @('', '/subscriptions/s1') }
-        Mock -ModuleName PimCli Invoke-PimArm {
-            if ($Uri -like '/providers/*') { throw '{"error":{"code":"InsufficientPermissions","message":"no access"}}' }
-            [pscustomobject]@{ value = @() }
-        }
+        Mock -ModuleName PimCli Invoke-PimGetMany { Get-FakeManyResults $Requests { param($Uri)
+                if ($Uri -like '/providers/*') { throw '{"error":{"code":"InsufficientPermissions","message":"no access"}}' }
+                [pscustomobject]@{ value = @() }
+            } }
         $r = Get-PimPendingRequests -Config @{ tenantId = 't'; sources = @('azure') }
         $r.Requests | Should -HaveCount 0
         $r.Warnings | Should -HaveCount 0
-        Should -Invoke -ModuleName PimCli Invoke-PimArm -Times 1 -Exactly -ParameterFilter { $Uri -like '/subscriptions/s1/*' }
+    }
+    It 'warns when an Azure scope fails for another reason' {
+        Mock -ModuleName PimCli Get-PimAzureScopes { , @('/subscriptions/s1') }
+        Mock -ModuleName PimCli Invoke-PimGetMany { Get-FakeManyResults $Requests { param($Uri) throw '{"error":{"code":"InvalidResourceType","message":"bad"}}' } }
+        $r = Get-PimPendingRequests -Config @{ tenantId = 't'; sources = @('azure') }
+        $r.Warnings | Should -HaveCount 1
+        $r.Warnings[0] | Should -BeLike '*InvalidResourceType*'
     }
     It 'selects requests by id, exact name or substring and fails clearly otherwise' {
         $reqs = @([pscustomobject]@{ Id = 'req-e'; Name = 'Global Reader' }, [pscustomobject]@{ Id = 'req-g'; Name = 'Admins (member)' })
@@ -357,6 +373,109 @@ Describe 'Pending approval requests' {
         $r = Invoke-PimCancelRequest -Request ([pscustomobject]@{ Name = 'Global Reader'; Api = 'graph'; CancelUri = '/roleManagement/directory/roleAssignmentScheduleRequests/req-e/cancel' })
         $r.Status | Should -Be 'Canceled'
         Should -Invoke -ModuleName PimCli Invoke-PimGraph -Times 1 -Exactly -ParameterFilter { $Method -eq 'POST' -and $Uri -eq '/roleManagement/directory/roleAssignmentScheduleRequests/req-e/cancel' }
+    }
+}
+
+Describe 'Parallel reads (Invoke-PimGetMany)' {
+    BeforeEach {
+        InModuleScope PimCli { $script:GraphProfile = @{ name = 'p'; tenantId = 't' } }
+        Mock -ModuleName PimCli Get-PimGraphToken { 'graph-token' }
+        Mock -ModuleName PimCli Get-PimArmToken { 'arm-token' }
+    }
+    It 'keeps the request order, parses success and keeps error text that ConvertFrom-PimGraphError reads' {
+        Mock -ModuleName PimCli Send-PimHttpGetMany {
+            , @(
+                [pscustomobject]@{ Status = 200; Body = '{"value":[{"id":"a"}]}' }
+                [pscustomobject]@{ Status = 403; Body = '{"error":{"code":"InsufficientPermissions","message":"no"}}' }
+                [pscustomobject]@{ Status = 200; Body = '{"value":[{"id":"c"}]}' }
+            )
+        }
+        $r = Invoke-PimGetMany -Requests @(
+            @{ Api = 'graph'; Uri = '/a' }
+            @{ Api = 'arm'; TenantId = 't'; Uri = '/b' }
+            @{ Api = 'arm'; TenantId = 't'; Uri = 'https://management.azure.com/c' }
+        )
+        $r | Should -HaveCount 3
+        $r[0].Response.value[0].id | Should -Be 'a'
+        ConvertFrom-PimGraphError $r[1].Error | Should -Be 'InsufficientPermissions'
+        $r[2].Response.value[0].id | Should -Be 'c'
+        Should -Invoke -ModuleName PimCli Send-PimHttpGetMany -Times 1 -Exactly -ParameterFilter {
+            $Requests[0].Url -eq 'https://graph.microsoft.com/v1.0/a' -and $Requests[0].Token -eq 'graph-token' -and
+            $Requests[1].Url -eq 'https://management.azure.com/b' -and $Requests[1].Token -eq 'arm-token' -and
+            $Requests[2].Url -eq 'https://management.azure.com/c'
+        }
+    }
+    It 'retries a throttled or failed read once through the sequential call' {
+        Mock -ModuleName PimCli Send-PimHttpGetMany {
+            , @([pscustomobject]@{ Status = 429; Body = '' }, [pscustomobject]@{ Status = 503; Body = '' })
+        }
+        Mock -ModuleName PimCli Invoke-PimArm { [pscustomobject]@{ value = @('ok') } }
+        Mock -ModuleName PimCli Invoke-PimGraph { throw '{"error":{"code":"ServiceUnavailable","message":"down"}}' }
+        $r = Invoke-PimGetMany -Requests @(@{ Api = 'arm'; TenantId = 't'; Uri = '/x' }, @{ Api = 'graph'; Uri = '/y' })
+        $r[0].Response.value | Should -Be 'ok'
+        $r[1].Error | Should -BeLike '*ServiceUnavailable*'
+        Should -Invoke -ModuleName PimCli Invoke-PimArm -Times 1 -Exactly -ParameterFilter { $Uri -eq '/x' }
+        Should -Invoke -ModuleName PimCli Invoke-PimGraph -Times 1 -Exactly -ParameterFilter { $Uri -eq '/y' }
+    }
+    It 'throws sign-in problems before sending anything' {
+        $signIn = InModuleScope PimCli { [PimException]::new('Azure sign-in required', 2, 'LoginRequired') }
+        Mock -ModuleName PimCli Get-PimArmToken { throw $signIn }
+        Mock -ModuleName PimCli Send-PimHttpGetMany { throw 'should not be called' }
+        $err = { Invoke-PimGetMany -Requests @(@{ Api = 'arm'; TenantId = 't'; Uri = '/x' }) } | Should -Throw -PassThru
+        $err.Exception.Code | Should -Be 'LoginRequired'
+        Should -Invoke -ModuleName PimCli Send-PimHttpGetMany -Times 0 -Exactly
+    }
+    It 'turns the first failed read into the error the sequential calls threw' {
+        $results = @(
+            [pscustomobject]@{ Uri = '/a'; Response = [pscustomobject]@{ value = @(1, 2) }; Error = $null }
+            [pscustomobject]@{ Uri = '/b'; Response = $null; Error = '{"error":{"code":"Forbidden2"}}' }
+        )
+        { Get-PimManyValues -Results $results } | Should -Throw '*Forbidden2*'
+        $ok = Get-PimManyValues -Results @($results[0], [pscustomobject]@{ Uri = '/c'; Response = [pscustomobject]@{ value = @() }; Error = $null })
+        $ok | Should -HaveCount 2
+        $ok[0] | Should -HaveCount 2
+        $ok[1] | Should -HaveCount 0
+    }
+    It 'sends every request at once over HTTP and returns the answers in order' {
+        # The server answers only after all three requests have arrived, so sequential sends would never complete.
+        $port = Get-Random -Minimum 20000 -Maximum 40000
+        $server = [powershell]::Create()
+        $null = $server.AddScript({
+                param($Port)
+                $listener = [System.Net.HttpListener]::new()
+                $listener.Prefixes.Add("http://localhost:$Port/")
+                $listener.Start()
+                try {
+                    $contexts = [System.Collections.Generic.List[object]]::new()
+                    while ($contexts.Count -lt 3) {
+                        $task = $listener.GetContextAsync()
+                        if (-not $task.Wait(8000)) { return }
+                        $contexts.Add($task.Result)
+                    }
+                    foreach ($c in $contexts) {
+                        $c.Response.StatusCode = if ($c.Request.Url.AbsolutePath -eq '/missing') { 404 } else { 200 }
+                        $bytes = [Text.Encoding]::UTF8.GetBytes("$($c.Request.Url.AbsolutePath)|$($c.Request.Headers['Authorization'])")
+                        $c.Response.OutputStream.Write($bytes, 0, $bytes.Length)
+                        $c.Response.Close()
+                    }
+                }
+                finally { $listener.Stop() }
+            }).AddArgument($port)
+        $handle = $server.BeginInvoke()
+        Start-Sleep -Milliseconds 300
+        try {
+            $answers = Send-PimHttpGetMany -Requests @(
+                @{ Url = "http://localhost:$port/one"; Token = 't1' }
+                @{ Url = "http://localhost:$port/missing"; Token = 't2' }
+                @{ Url = "http://localhost:$port/three"; Token = 't3' }
+            )
+        }
+        finally { $server.EndInvoke($handle); $server.Dispose() }
+        $answers | Should -HaveCount 3
+        $answers[0].Status | Should -Be 200
+        $answers[0].Body | Should -Be '/one|Bearer t1'
+        $answers[1].Status | Should -Be 404
+        $answers[2].Body | Should -Be '/three|Bearer t3'
     }
 }
 

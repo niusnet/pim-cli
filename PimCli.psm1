@@ -46,6 +46,7 @@ $script:MinMinutesBeforeDeactivate = 5
 
 # ARM access tokens per tenant for the lifetime of the process.
 $script:ArmTokens = @{}
+$script:HttpClient = $null
 
 # Graph: Microsoft Graph Command Line Tools public client; tokens per profile.
 $script:LoginBase = 'https://login.microsoftonline.com'
@@ -1085,6 +1086,87 @@ function Invoke-PimGraph {
     Invoke-RestMethod @params
 }
 
+function Send-PimHttpGetMany {
+    <#
+        Sends every GET at once over one shared HttpClient and waits for all of them.
+        Requests: @{ Url; Token }. Returns @{ Status; Body } per request, in the same order; Status 0 means no response.
+    #>
+    param([Parameter(Mandatory)] [AllowEmptyCollection()] [object[]] $Requests)
+    if (-not $script:HttpClient) {
+        $script:HttpClient = [System.Net.Http.HttpClient]::new()
+        $script:HttpClient.Timeout = [timespan]::FromSeconds(60)
+    }
+    $tasks = foreach ($r in $Requests) {
+        $message = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::Get, [string] $r.Url)
+        $message.Headers.Authorization = [System.Net.Http.Headers.AuthenticationHeaderValue]::new('Bearer', [string] $r.Token)
+        $script:HttpClient.SendAsync($message)
+    }
+    $results = foreach ($task in @($tasks)) {
+        try {
+            $response = $task.GetAwaiter().GetResult()
+            [pscustomobject]@{ Status = [int] $response.StatusCode; Body = $response.Content.ReadAsStringAsync().GetAwaiter().GetResult() }
+            $response.Dispose()
+        }
+        catch {
+            [pscustomobject]@{ Status = 0; Body = $_.Exception.Message }
+        }
+    }
+    return , @($results)
+}
+
+function Invoke-PimGetMany {
+    <#
+        Runs several Graph/ARM GETs in parallel. Requests: @{ Api = 'graph' | 'arm'; Uri; TenantId (arm) }.
+        Returns @{ Uri; Response; Error } per request, in the same order. Error holds the response text, so
+        ConvertFrom-PimGraphError reads it like an Invoke-RestMethod failure. Throttled (429) or server (5xx) answers
+        are retried once through Invoke-PimGraph / Invoke-PimArm. Token problems throw before anything is sent.
+    #>
+    param([Parameter(Mandatory)] [AllowEmptyCollection()] [object[]] $Requests)
+    $wire = foreach ($r in $Requests) {
+        if ($r.Api -eq 'arm') {
+            @{ Url = if ($r.Uri -like 'https://*') { $r.Uri } else { "$script:ArmBase$($r.Uri)" }; Token = Get-PimArmToken -TenantId $r.TenantId }
+        }
+        else {
+            if (-not $script:GraphProfile) {
+                throw [PimException]::new('Graph is not connected. Call Connect-Pim first.', $script:ExitCode.Error, 'NotConnected')
+            }
+            @{ Url = if ($r.Uri -like 'https://*') { $r.Uri } else { "$script:GraphBase$($r.Uri)" }; Token = Get-PimGraphToken -Config $script:GraphProfile }
+        }
+    }
+    $answers = if (@($wire).Count) { Send-PimHttpGetMany -Requests @($wire) } else { @() }
+
+    $results = for ($i = 0; $i -lt @($Requests).Count; $i++) {
+        $r = @($Requests)[$i]
+        $a = @($answers)[$i]
+        $result = [pscustomobject]@{ Uri = $r.Uri; Response = $null; Error = $null }
+        if ($a.Status -ge 200 -and $a.Status -lt 300) {
+            $result.Response = if ($a.Body) { $a.Body | ConvertFrom-Json } else { $null }
+        }
+        elseif ($a.Status -eq 429 -or $a.Status -ge 500 -or $a.Status -eq 0) {
+            try {
+                $result.Response = if ($r.Api -eq 'arm') { Invoke-PimArm -TenantId $r.TenantId -Method GET -Uri $r.Uri } else { Invoke-PimGraph -Method GET -Uri $r.Uri }
+            }
+            catch {
+                if ($_.Exception -is [PimException]) { throw }
+                $result.Error = Get-PimErrorText $_
+            }
+        }
+        else {
+            $result.Error = "HTTP $($a.Status): $($a.Body)"
+        }
+        $result
+    }
+    return , @($results)
+}
+
+function Get-PimManyValues {
+    <# The 'value' arrays of Invoke-PimGetMany results, in order. Throws the first error, as the sequential calls did. #>
+    param([Parameter(Mandatory)] [AllowEmptyCollection()] [object[]] $Results)
+    $firstError = @($Results | Where-Object { $_.Error }) | Select-Object -First 1
+    if ($firstError) { throw $firstError.Error }
+    return , @($Results | ForEach-Object { , @(Get-PimValue $_.Response) })
+}
+
 function Connect-PimGraph {
     <#
         Non-interactive: refreshes the stored token over HTTP and throws LoginRequired/MfaRequired, so agents never hang.
@@ -1200,8 +1282,12 @@ function Get-PimProp {
 function Get-PimEntraItems {
     param([Parameter(Mandatory)] [string] $PrincipalId)
     $filter = [uri]::EscapeDataString("principalId eq '$PrincipalId'")
-    $eligible = Get-PimValue (Invoke-PimGraph GET "/roleManagement/directory/roleEligibilityScheduleInstances?`$filter=$filter&`$expand=roleDefinition")
-    $assigned = Get-PimValue (Invoke-PimGraph GET "/roleManagement/directory/roleAssignmentScheduleInstances?`$filter=$filter&`$expand=roleDefinition")
+    $values = Get-PimManyValues (Invoke-PimGetMany -Requests @(
+            @{ Api = 'graph'; Uri = "/roleManagement/directory/roleEligibilityScheduleInstances?`$filter=$filter&`$expand=roleDefinition" }
+            @{ Api = 'graph'; Uri = "/roleManagement/directory/roleAssignmentScheduleInstances?`$filter=$filter&`$expand=roleDefinition" }
+        ))
+    $eligible = $values[0]
+    $assigned = $values[1]
     foreach ($e in $eligible) {
         $active = @($assigned | Where-Object { $_.roleDefinitionId -eq $e.roleDefinitionId -and $_.directoryScopeId -eq $e.directoryScopeId }) | Select-Object -First 1
         [pscustomobject]@{
@@ -1223,8 +1309,12 @@ function Get-PimEntraItems {
 function Get-PimGroupItems {
     param([Parameter(Mandatory)] [string] $PrincipalId)
     $filter = [uri]::EscapeDataString("principalId eq '$PrincipalId'")
-    $eligible = Get-PimValue (Invoke-PimGraph GET "/identityGovernance/privilegedAccess/group/eligibilityScheduleInstances?`$filter=$filter&`$expand=group")
-    $assigned = Get-PimValue (Invoke-PimGraph GET "/identityGovernance/privilegedAccess/group/assignmentScheduleInstances?`$filter=$filter")
+    $values = Get-PimManyValues (Invoke-PimGetMany -Requests @(
+            @{ Api = 'graph'; Uri = "/identityGovernance/privilegedAccess/group/eligibilityScheduleInstances?`$filter=$filter&`$expand=group" }
+            @{ Api = 'graph'; Uri = "/identityGovernance/privilegedAccess/group/assignmentScheduleInstances?`$filter=$filter" }
+        ))
+    $eligible = $values[0]
+    $assigned = $values[1]
     foreach ($e in $eligible) {
         $active = @($assigned | Where-Object { $_.groupId -eq $e.groupId -and $_.accessId -eq $e.accessId }) | Select-Object -First 1
         $groupName = Get-PimProp $e 'group' 'displayName'
@@ -1263,15 +1353,17 @@ function Get-PimAzureItems {
     $api = "api-version=$script:ArmApiVersion&`$filter=asTarget()"
     $scopes = Get-PimAzureScopes -TenantId $TenantId
 
+    # Two reads per scope, all sent at once: with several subscriptions this is the slowest part of status.
+    $calls = foreach ($scope in $scopes) {
+        @{ Api = 'arm'; TenantId = $TenantId; Uri = "$scope/providers/Microsoft.Authorization/roleEligibilityScheduleInstances?$api" }
+        @{ Api = 'arm'; TenantId = $TenantId; Uri = "$scope/providers/Microsoft.Authorization/roleAssignmentScheduleInstances?$api" }
+    }
+    $values = Get-PimManyValues (Invoke-PimGetMany -Requests @($calls))
     $eligible = @{}
     $assigned = [System.Collections.Generic.List[object]]::new()
-    foreach ($scope in $scopes) {
-        foreach ($e in (Get-PimValue (Invoke-PimArm -TenantId $TenantId -Method GET -Uri "$scope/providers/Microsoft.Authorization/roleEligibilityScheduleInstances?$api"))) {
-            $eligible[$e.id] = $e
-        }
-        foreach ($a in (Get-PimValue (Invoke-PimArm -TenantId $TenantId -Method GET -Uri "$scope/providers/Microsoft.Authorization/roleAssignmentScheduleInstances?$api"))) {
-            $assigned.Add($a)
-        }
+    for ($i = 0; $i -lt $values.Count; $i += 2) {
+        foreach ($e in $values[$i]) { $eligible[$e.id] = $e }
+        foreach ($a in $values[$i + 1]) { $assigned.Add($a) }
     }
 
     foreach ($e in $eligible.Values) {
@@ -1464,16 +1556,16 @@ function Get-PimPendingRequests {
     if ('azure' -in $sources) {
         try {
             $seen = @{}
-            foreach ($scope in (Get-PimAzureScopes -TenantId $Config.tenantId)) {
-                $uri = "$scope/providers/Microsoft.Authorization/roleAssignmentScheduleRequests?api-version=$script:ArmApiVersion&`$filter=asRequestor()"
-                try { $page = Invoke-PimArm -TenantId $Config.tenantId -Method GET -Uri $uri }
-                catch {
-                    if ($_.Exception -is [PimException]) { throw }
+            $calls = foreach ($scope in (Get-PimAzureScopes -TenantId $Config.tenantId)) {
+                @{ Api = 'arm'; TenantId = $Config.tenantId; Uri = "$scope/providers/Microsoft.Authorization/roleAssignmentScheduleRequests?api-version=$script:ArmApiVersion&`$filter=asRequestor()" }
+            }
+            foreach ($result in (Invoke-PimGetMany -Requests @($calls))) {
+                if ($result.Error) {
                     # Reading requests needs read access on the scope (the tenant root usually has none): skip it.
-                    if ((ConvertFrom-PimGraphError $_) -match 'InsufficientPermissions|AuthorizationFailed') { continue }
-                    throw
+                    if ((ConvertFrom-PimGraphError $result.Error) -match 'InsufficientPermissions|AuthorizationFailed') { continue }
+                    throw $result.Error
                 }
-                foreach ($r in (Get-PimValue $page)) {
+                foreach ($r in (Get-PimValue $result.Response)) {
                     $p = $r.properties
                     if ((Get-PimProp $p 'status') -ne 'PendingApproval' -or $seen.ContainsKey($r.id)) { continue }
                     $seen[$r.id] = $true

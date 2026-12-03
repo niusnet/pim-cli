@@ -14,6 +14,16 @@ BeforeAll {
             ActiveStart = $ActiveStart; ActiveEnd = $ActiveEnd
         }
     }
+
+    function Get-FakeManyResults {
+        <# Stands in for Invoke-PimGetMany: answers each request with $Answer (given the Uri), capturing throws as Error text. #>
+        param([object[]] $Requests, [scriptblock] $Answer)
+        , @(foreach ($r in $Requests) {
+                $result = [pscustomobject]@{ Uri = $r.Uri; Response = $null; Error = $null }
+                try { $result.Response = & $Answer $r.Uri } catch { $result.Error = "$_" }
+                $result
+            })
+    }
 }
 
 Describe 'ConvertTo-PimIsoDuration' {
@@ -183,7 +193,7 @@ Describe 'Invoke-PimRenew' {
 
 Describe 'Get-PimItems' {
     It 'merges eligibility with active assignments for roles and groups' {
-        Mock -ModuleName PimCli Invoke-PimGraph {
+        Mock -ModuleName PimCli Invoke-PimGetMany { Get-FakeManyResults $Requests { param($Uri)
             switch -Wildcard ($Uri) {
                 '/roleManagement/directory/roleEligibilityScheduleInstances*' {
                     [pscustomobject]@{ value = @([pscustomobject]@{ roleDefinitionId = 'r1'; directoryScopeId = '/'; endDateTime = '2027-01-01T00:00:00Z'; roleDefinition = [pscustomobject]@{ displayName = 'Global Reader' } }) }
@@ -195,7 +205,7 @@ Describe 'Get-PimItems' {
                     [pscustomobject]@{ value = @([pscustomobject]@{ groupId = 'g1'; accessId = 'member'; endDateTime = $null; group = [pscustomobject]@{ displayName = 'PIM-Owners' } }) }
                 }
                 '/identityGovernance/privilegedAccess/group/assignmentScheduleInstances*' { [pscustomobject]@{ value = @() } }
-            }
+            } }
         }
         $r = Get-PimItems -Config @{ tenantId = 't'; sources = @('entra', 'groups') } -PrincipalId 'me'
         $r.Warnings.Count | Should -Be 0
@@ -208,10 +218,10 @@ Describe 'Get-PimItems' {
         $group.Active | Should -BeFalse
     }
     It 'keeps going and warns when one source is forbidden' {
-        Mock -ModuleName PimCli Invoke-PimGraph {
-            if ($Uri -like '/identityGovernance/*') { throw '{"error":{"code":"Forbidden","message":"{\"errorCode\":\"PermissionScopeNotGranted\"}"}}' }
-            [pscustomobject]@{ value = @() }
-        }
+        Mock -ModuleName PimCli Invoke-PimGetMany { Get-FakeManyResults $Requests { param($Uri)
+                if ($Uri -like '/identityGovernance/*') { throw '{"error":{"code":"Forbidden","message":"{\"errorCode\":\"PermissionScopeNotGranted\"}"}}' }
+                [pscustomobject]@{ value = @() }
+            } }
         $r = Get-PimItems -Config @{ tenantId = 't'; sources = @('entra', 'groups') } -PrincipalId 'me'
         $r.Warnings | Should -HaveCount 1
         $r.Warnings[0] | Should -BeLike '*PermissionScopeNotGranted*'
@@ -310,16 +320,26 @@ Describe 'Azure resource roles' {
                     expandedProperties = [pscustomobject]@{ roleDefinition = [pscustomobject]@{ displayName = 'Contributor' }; scope = [pscustomobject]@{ displayName = 'Prod'; type = 'subscription' } } } }
             switch -Wildcard ($Uri) {
                 '/subscriptions?*' { [pscustomobject]@{ value = @([pscustomobject]@{ subscriptionId = 's1'; state = 'Enabled' }, [pscustomobject]@{ subscriptionId = 's2'; state = 'Disabled' }) } }
-                '*roleEligibilityScheduleInstances*' { [pscustomobject]@{ value = @($elig) } }
-                '*roleAssignmentScheduleInstances*' { [pscustomobject]@{ value = @() } }
             }
         }
+        Mock -ModuleName PimCli Invoke-PimGetMany { Get-FakeManyResults $Requests { param($Uri)
+                $elig = [pscustomobject]@{ id = 'e1'; properties = [pscustomobject]@{
+                        roleDefinitionId = 'rd'; scope = '/subscriptions/s1'; principalId = 'oid'; roleEligibilityScheduleId = 'sched'; endDateTime = $null
+                        expandedProperties = [pscustomobject]@{ roleDefinition = [pscustomobject]@{ displayName = 'Contributor' }; scope = [pscustomobject]@{ displayName = 'Prod'; type = 'subscription' } } } }
+                switch -Wildcard ($Uri) {
+                    '*roleEligibilityScheduleInstances*' { [pscustomobject]@{ value = @($elig) } }
+                    '*roleAssignmentScheduleInstances*' { [pscustomobject]@{ value = @() } }
+                }
+            } }
         $items = @(Get-PimAzureItems -TenantId 't')
         $items | Should -HaveCount 1
         $items[0].Name | Should -Be 'Contributor @ Prod'
         $items[0].PrincipalId | Should -Be 'oid'
         $items[0].Active | Should -BeFalse
-        Should -Invoke -ModuleName PimCli Invoke-PimArm -Times 0 -ParameterFilter { $Uri -like '/subscriptions/s2/*' }
+        # The tenant root and the enabled subscription, two reads each, sent together; the disabled one is never read.
+        Should -Invoke -ModuleName PimCli Invoke-PimGetMany -Times 1 -Exactly -ParameterFilter {
+            @($Requests).Count -eq 4 -and -not ($Requests | Where-Object { $_.Uri -like '/subscriptions/s2/*' })
+        }
     }
 }
 
