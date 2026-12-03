@@ -397,7 +397,8 @@ function Get-PimArmToken {
     if (-not $token) {
         $reason = if ($script:ArmError) { " ($script:ArmError)" } else { '' }
         $profileArg = if ($script:GraphProfile) { " -Profile $($script:GraphProfile.name)" } else { '' }
-        throw [PimException]::new("Azure sign-in required for tenant $TenantId$reason. Run: pim login$profileArg", $script:ExitCode.LoginRequired, 'LoginRequired')
+        $fallback = if ($script:ArmError) { " If the tenant keeps refusing it, sign in to the Azure CLI instead: az login --tenant $TenantId --allow-no-subscriptions" } else { '' }
+        throw [PimException]::new("Azure sign-in required for tenant $TenantId$reason. Run: pim login$profileArg (browser).$fallback", $script:ExitCode.LoginRequired, 'LoginRequired')
     }
     $script:ArmTokens[$TenantId] = $token
     return $token
@@ -466,7 +467,7 @@ function Set-PimOwnerOnly {
                 [System.IO.FileSystemAclExtensions]::SetAccessControl([System.IO.FileInfo]::new($Path), $acl)
             }
         }
-        catch { Write-Verbose "Could not restrict the ACL of ${Path}: $($_.Exception.Message)" }
+        catch { throw "Could not restrict permissions on ${Path}: $($_.Exception.Message)" }
         return
     }
     $mode = if ($Directory) { 'UserRead, UserWrite, UserExecute' } else { 'UserRead, UserWrite' }
@@ -807,8 +808,11 @@ function Stop-PimLoopbackListener {
 }
 
 function Wait-PimRedirect {
-    <# Waits for the browser to return to the loopback address. Returns the query parameters, or $null at the deadline. #>
-    param([Parameter(Mandatory)] $Listener, [Parameter(Mandatory)] [datetime] $Deadline)
+    <#
+        Waits for the browser to return to the loopback address. Returns the query parameters, or $null at the deadline.
+        With State, requests carrying another state are answered and ignored, so a stray local request cannot end the sign-in.
+    #>
+    param([Parameter(Mandatory)] $Listener, [Parameter(Mandatory)] [datetime] $Deadline, [string] $State)
     $pending = @{}
     foreach ($l in $Listener.Listeners) { $pending[$l] = $l.AcceptTcpClientAsync() }
     while ([datetime]::UtcNow -lt $Deadline) {
@@ -818,12 +822,14 @@ function Wait-PimRedirect {
             $pending[$l] = $l.AcceptTcpClientAsync()
             if ($task.IsFaulted) { continue }
             $client = $task.Result
+            $result = $null
             try {
                 $client.ReceiveTimeout = 5000
                 $stream = $client.GetStream()
                 $reader = [System.IO.StreamReader]::new($stream, [System.Text.Encoding]::ASCII, $false, 4096, $true)
                 $query = ConvertFrom-PimRedirectRequest $reader.ReadLine()
-                $isRedirect = $query.ContainsKey('code') -or $query.ContainsKey('error')
+                $isRedirect = ($query.ContainsKey('code') -or $query.ContainsKey('error')) -and (-not $State -or $query['state'] -eq $State)
+                if ($isRedirect) { $result = $query }
                 $page = if (-not $isRedirect) { 'Not found.' }
                 elseif ($query.ContainsKey('code')) { '<h3>pim: signed in.</h3><p>You can close this tab and return to the terminal.</p>' }
                 else { '<h3>pim: sign-in failed.</h3><p>Return to the terminal for details.</p>' }
@@ -833,10 +839,11 @@ function Wait-PimRedirect {
                 $stream.Write($head, 0, $head.Length)
                 $stream.Write($body, 0, $body.Length)
                 $stream.Flush()
-                if ($isRedirect) { return $query }
             }
             catch { }
             finally { $client.Dispose() }
+            # The browser may close before the answer is written; the code it sent still counts.
+            if ($result) { return $result }
         }
         Invoke-PimUiPump
         Start-Sleep -Milliseconds 200
@@ -865,7 +872,7 @@ function Start-PimBrowserLogin {
         if ($script:LoginOptions.Notify) {
             Show-PimNotification -Title "pim: sign-in needed ($($Config.name))" -Text 'Click to sign in in the browser.' -Url $url | Out-Null
         }
-        $query = Wait-PimRedirect -Listener $listener -Deadline ([datetime]::UtcNow.AddSeconds($timeout))
+        $query = Wait-PimRedirect -Listener $listener -Deadline ([datetime]::UtcNow.AddSeconds($timeout)) -State $state
     }
     finally {
         Stop-PimLoopbackListener $listener
@@ -1549,7 +1556,8 @@ function Save-PimState {
     )
     $path = Get-PimStatePath $ProfileName
     $dir = Split-Path -Parent $path
-    if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+    try { if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null } }
+    catch { Write-Verbose "State cache unavailable: $($_.Exception.Message)"; return }
     $rows = @(foreach ($i in $Items) {
             [ordered]@{
                 kind      = $i.Kind
@@ -1559,8 +1567,11 @@ function Save-PimState {
                 activeEnd = if ($i.ActiveEnd) { ([datetimeoffset] $i.ActiveEnd).UtcDateTime.ToString('o') } else { $null }
             }
         })
-    [ordered]@{ profile = $ProfileName; updatedAt = $Now.ToString('o'); loginRequired = [bool] $LoginRequired; items = $rows } |
-        ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $path -Encoding utf8
+    try {
+        [ordered]@{ profile = $ProfileName; updatedAt = $Now.ToString('o'); loginRequired = [bool] $LoginRequired; items = $rows } |
+            ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $path -Encoding utf8 -ErrorAction Stop
+    }
+    catch { Write-Verbose "State cache unavailable: $($_.Exception.Message)" }
 }
 
 function Set-PimStateLoginRequired {
@@ -1667,7 +1678,9 @@ function Invoke-PimAutoRenew {
         Keeps the given items active for a fixed number of extra renewals per profile, then returns.
         Each renewal re-activates the items for the same hours as the initial activation, LeadMinutes before
         they end. Runs in the calling process: no scheduled task and no background process.
-        Contexts: @{ Config; Names; Hours; Justification }. OnCycle receives one result per renewal.
+        Contexts: @{ Config; Names; Hours; Justification; ExpectedEnd }. ExpectedEnd (UTC) is when the activation
+        that was just requested should end; it is used while a new activation does not show in the inventory yet.
+        OnCycle receives one result per renewal.
     #>
     param(
         [Parameter(Mandatory)] [object[]] $Contexts,
@@ -1676,7 +1689,8 @@ function Invoke-PimAutoRenew {
         [scriptblock] $OnCycle
     )
     $state = @(foreach ($ctx in $Contexts) {
-            [pscustomobject]@{ Ctx = $ctx; Left = $Renewals; Done = 0; Stopped = $null; Wake = $null; NotBefore = $null }
+            $expected = if ($ctx['ExpectedEnd']) { ([datetimeoffset] $ctx['ExpectedEnd']).UtcDateTime } else { $null }
+            [pscustomobject]@{ Ctx = $ctx; Left = $Renewals; Done = 0; Stopped = $null; Wake = $null; NotBefore = $null; ExpectedEnd = $expected }
         })
     $summary = [System.Collections.Generic.List[object]]::new()
     while ($true) {
@@ -1687,6 +1701,11 @@ function Invoke-PimAutoRenew {
             try {
                 $t = Get-PimAutoRenewTargets -Config $s.Ctx.Config -Names $s.Ctx.Names
                 $s.Wake = Get-PimAutoRenewWakeTime -Items $t.Targets -LeadMinutes $LeadMinutes
+                if (-not $s.Wake -and $s.ExpectedEnd -and $s.ExpectedEnd -gt [datetime]::UtcNow) {
+                    # Still provisioning: plan the renewal from the requested end time.
+                    $s.Wake = $s.ExpectedEnd.AddMinutes(-$LeadMinutes)
+                    if ($s.Wake -lt [datetime]::UtcNow) { $s.Wake = [datetime]::UtcNow }
+                }
                 if (-not $s.Wake) { $s.Stopped = 'NothingActive' }
                 elseif ($s.NotBefore -and $s.Wake -lt $s.NotBefore) { $s.Wake = $s.NotBefore }
             }
@@ -1699,7 +1718,7 @@ function Invoke-PimAutoRenew {
             & $OnCycle @{ ok = $true; code = 0; waiting = $true; nextRenewal = $next.ToString('o'); message = "Auto-renew: next renewal at $($next.ToLocalTime().ToString('HH:mm')) ($(@($waiting | ForEach-Object { "$($_.Ctx.Config.name) $($_.Left) left" }) -join ', ')). Ctrl+C stops it." }
         }
         Wait-PimUntil -Time $next
-        foreach ($s in @($waiting | Where-Object { $_.Wake -le [datetime]::UtcNow.AddSeconds(1) })) {
+        foreach ($s in @($waiting | Where-Object { $_.Wake -le $next })) {
             $config = $s.Ctx.Config
             $s.Wake = $null
             try {
@@ -1709,7 +1728,12 @@ function Invoke-PimAutoRenew {
                         Invoke-PimRenew -Item $item -PrincipalId $principalId -Hours $s.Ctx.Hours -Justification $s.Ctx.Justification -ThresholdMinutes ($LeadMinutes + 1) -TenantId $config.tenantId
                     })
                 $renewed = @($results | Where-Object { $_.Action -eq 'activate' -and $_.ExitCode -in 0, $script:ExitCode.PendingApproval -and $_.Status -ne 'AlreadyActive' })
-                if ($renewed) { $s.Left--; $s.Done++ }
+                if ($renewed) {
+                    $s.Left--; $s.Done++
+                    $s.ExpectedEnd = [datetime]::UtcNow.AddHours([double] $s.Ctx.Hours)
+                    # The new activation is not due before its own lead time, even if the inventory lags behind.
+                    $s.NotBefore = $s.ExpectedEnd.AddMinutes(-$LeadMinutes - 2)
+                }
                 else { $s.NotBefore = [datetime]::UtcNow.AddMinutes(1) }   # nothing was due yet: never spin
                 Save-PimState -ProfileName $config.name -Items (Update-PimItemsFromResults -Items $t.Items -Results $results)
                 $worst = [int] (($results | Measure-Object -Property ExitCode -Maximum).Maximum)

@@ -144,7 +144,8 @@ Describe 'Browser sign-in (PKCE)' {
             Start-PimBrowserLogin -Config $cfg
             Read-PimRefreshToken -Config $cfg | Should -Be 'rt-from-browser'
         }
-        It 'rejects a response with another state' {
+        It 'ignores a response with another state and never redeems its code' {
+            Set-PimLoginOptions -TimeoutSeconds 2
             Mock -ModuleName PimCli Open-PimUrl {
                 $redirect = [uri]::UnescapeDataString(([regex]::Match($Url, 'redirect_uri=([^&]+)')).Groups[1].Value)
                 $script:browser = [System.Net.Http.HttpClient]::new()
@@ -152,8 +153,23 @@ Describe 'Browser sign-in (PKCE)' {
                 return $true
             }
             $err = { Start-PimBrowserLogin -Config $cfg } | Should -Throw -PassThru
-            $err.Exception.Code | Should -Be 'StateMismatch'
+            $err.Exception.Code | Should -Be 'LoginTimeout'
+            Should -Invoke -ModuleName PimCli Invoke-PimTokenEndpoint -Times 0 -Exactly
             Read-PimRefreshToken -Config $cfg | Should -BeNullOrEmpty
+        }
+        It 'keeps the code when the browser closes before the answer is written' {
+            Mock -ModuleName PimCli Open-PimUrl {
+                $port = [int] ([regex]::Match([uri]::UnescapeDataString($Url), 'localhost:(\d+)')).Groups[1].Value
+                $state = ([regex]::Match($Url, 'state=([^&]+)')).Groups[1].Value
+                $tcp = [System.Net.Sockets.TcpClient]::new('127.0.0.1', $port)
+                $bytes = [System.Text.Encoding]::ASCII.GetBytes("GET /?code=good-code&state=$state HTTP/1.1`r`nHost: localhost`r`n`r`n")
+                $tcp.GetStream().Write($bytes, 0, $bytes.Length)
+                $tcp.Client.LingerState = [System.Net.Sockets.LingerOption]::new($true, 0)
+                $tcp.Close()
+                return $true
+            }
+            Start-PimBrowserLogin -Config $cfg
+            Read-PimRefreshToken -Config $cfg | Should -Be 'rt-from-browser'
         }
         It 'times out with exit code 2 when nobody signs in' {
             Set-PimLoginOptions -TimeoutSeconds 1
@@ -402,6 +418,23 @@ Describe 'Auto-renew' {
             $summary = Invoke-PimAutoRenew -Contexts @($ctx) -Renewals 3
             Should -Invoke -ModuleName PimCli Invoke-PimRenew -Times 1 -Exactly
             $summary[0].Stopped | Should -BeLike 'Renewal failed*'
+        }
+        It 'waits for a new activation that is still provisioning instead of stopping' {
+            Mock -ModuleName PimCli Get-PimAutoRenewTargets {
+                $item = [pscustomobject]@{ Kind = 'Group'; Name = 'G'; Active = $false; Permanent = $false; ActiveEnd = $null }
+                [pscustomobject]@{ Principal = [pscustomobject]@{ Id = 'oid' }; Items = @($item); Targets = @($item) }
+            }
+            $c = $ctx.Clone(); $c.ExpectedEnd = [datetime]::UtcNow.AddMinutes(5)
+            $summary = Invoke-PimAutoRenew -Contexts @($c)
+            Should -Invoke -ModuleName PimCli Invoke-PimRenew -Times 1 -Exactly
+            $summary[0].Renewals | Should -Be 1
+        }
+        It 'never renews twice in a row when the inventory lags behind' {
+            Mock -ModuleName PimCli Wait-PimUntil { $script:waitedUntil.Add($Time) }
+            $script:waitedUntil = [System.Collections.Generic.List[datetime]]::new()
+            Invoke-PimAutoRenew -Contexts @($ctx) -Renewals 2 | Out-Null
+            $waitedUntil.Count | Should -Be 2
+            ($waitedUntil[1] - $waitedUntil[0]).TotalHours | Should -BeGreaterThan 3.5
         }
         It 'reports every renewal to the caller' {
             $script:records = [System.Collections.Generic.List[object]]::new()

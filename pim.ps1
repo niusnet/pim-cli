@@ -233,7 +233,7 @@ function Invoke-ProfileCommandCore {
             $worst = [int] (($results | Measure-Object -Property ExitCode -Maximum).Maximum)
             Save-PimState -ProfileName $config.name -Items (Update-PimItemsFromResults -Items @($inv.Items) -Results $results)
             if ($script:AutoRenewOn -and $Command -ne 'deactivate') {
-                $script:AutoRenewContexts.Add(@{ Config = $config; Names = @($targets | ForEach-Object { $_.Name }); Hours = $hours; Justification = $reason })
+                $script:AutoRenewContexts.Add(@{ Config = $config; Names = @($targets | ForEach-Object { $_.Name }); Hours = $hours; Justification = $reason; ExpectedEnd = [datetime]::UtcNow.AddHours($hours) })
             }
             return @{ ok = ($worst -eq 0); code = $worst; profile = $config.name; account = $principal.Upn; results = $results; warnings = @($inv.Warnings) }
         }
