@@ -3,18 +3,22 @@
     Installs or updates pim-cli for the current Windows user.
 
 .DESCRIPTION
+    Download and run the file (PowerShell 7; recommended on machines with endpoint protection):
+        irm https://raw.githubusercontent.com/niusnet/pim-cli/main/install.ps1 -OutFile pim-install.ps1
+        ./pim-install.ps1              # options: -LogonTask, -Uninstall, -NoPath, -NoSkill
+
     One-liner (PowerShell 5.1 or 7):
         irm https://raw.githubusercontent.com/niusnet/pim-cli/main/install.ps1 | iex
-
-    With options:
-        & ([scriptblock]::Create((irm https://raw.githubusercontent.com/niusnet/pim-cli/main/install.ps1))) -LogonTask
 
     What it does:
     - Downloads the latest pim-cli into %LOCALAPPDATA%\pim-cli\app. When run from a git clone, the clone is used instead.
     - Writes `pim.cmd` (PowerShell/cmd) and `pim` (Git Bash) to ~/.local/bin and adds that folder to the user PATH.
     - Installs the agent skill to ~/.agents/skills/pim and to the skills folder of each installed agent
       (Claude Code, Codex, OpenCode, Copilot, Gemini, Cursor, Pi, Factory).
-    - With -LogonTask, registers a scheduled task that runs `pim daily -All` one minute after logon.
+    - With -LogonTask, registers a scheduled task that runs `pim daily -All` one minute after logon. A logon task is
+      persistence that endpoint protection may report; leave it off on machines you do not manage.
+    - The commands call `pwsh -NoProfile -File` without changing the execution policy (the default RemoteSigned
+      runs these files, which carry no download mark).
     - With -Uninstall, removes all of the above. Profiles and sign-ins in %APPDATA%\pim-cli are kept.
 
     Runs on Windows PowerShell 5.1 so the one-liner works on a clean machine; pim itself needs PowerShell 7.2+.
@@ -99,9 +103,9 @@ $script = Join-Path $source 'pim.ps1'
 
 # 2. Command shims.
 if (-not (Test-Path -LiteralPath $binDir)) { New-Item -ItemType Directory -Path $binDir -Force | Out-Null }
-Set-Content -LiteralPath (Join-Path $binDir 'pim.cmd') -Encoding Ascii -Value "@echo off`r`npwsh -NoProfile -ExecutionPolicy Bypass -File `"$script`" %*"
+Set-Content -LiteralPath (Join-Path $binDir 'pim.cmd') -Encoding Ascii -Value "@echo off`r`npwsh -NoProfile -File `"$script`" %*"
 $bashScript = $script.Replace('\', '/')
-[IO.File]::WriteAllText((Join-Path $binDir 'pim'), "#!/usr/bin/env bash`nexec pwsh -NoProfile -ExecutionPolicy Bypass -File `"$bashScript`" `"`$@`"`n")
+[IO.File]::WriteAllText((Join-Path $binDir 'pim'), "#!/usr/bin/env bash`nexec pwsh -NoProfile -File `"$bashScript`" `"`$@`"`n")
 Write-Step "command 'pim' written to $binDir"
 
 # 3. PATH: append the folder to the user PATH once; existing entries are never rewritten.
@@ -149,10 +153,10 @@ if ($LogonTask) {
     $pwshPath = if ($pwsh) { $pwsh.Source } else { 'pwsh.exe' }
     $wt = Get-Command wt.exe -ErrorAction SilentlyContinue
     if ($wt) {
-        $action = New-ScheduledTaskAction -Execute 'wt.exe' -Argument "`"$pwshPath`" -NoProfile -NoExit -ExecutionPolicy Bypass -File `"$script`" daily -All"
+        $action = New-ScheduledTaskAction -Execute 'wt.exe' -Argument "`"$pwshPath`" -NoProfile -NoExit -File `"$script`" daily -All"
     }
     else {
-        $action = New-ScheduledTaskAction -Execute $pwshPath -Argument "-NoProfile -NoExit -ExecutionPolicy Bypass -File `"$script`" daily -All"
+        $action = New-ScheduledTaskAction -Execute $pwshPath -Argument "-NoProfile -NoExit -File `"$script`" daily -All"
     }
     $trigger = New-ScheduledTaskTrigger -AtLogOn -User "$env:USERDOMAIN\$env:USERNAME"
     $trigger.Delay = 'PT1M'
