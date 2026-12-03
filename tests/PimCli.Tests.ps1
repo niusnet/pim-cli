@@ -1,5 +1,7 @@
 BeforeAll {
     Import-Module (Join-Path $PSScriptRoot '..\PimCli.psm1') -Force
+    # Tests never open a browser, the clipboard or notifications.
+    $env:PIM_CLI_NO_BROWSER = '1'
 
     $script:Now = [datetime]::new(2026, 12, 3, 12, 0, 0, [DateTimeKind]::Utc)
 
@@ -352,9 +354,11 @@ Describe 'Graph token store' {
         Save-PimRefreshToken -Config $cfg -RefreshToken 'rt-secret-value'
         Read-PimRefreshToken -Config $cfg | Should -Be 'rt-secret-value'
     }
-    It 'encrypts the token with DPAPI on Windows' -Skip:(-not $IsWindows) {
-        Save-PimRefreshToken -Config $cfg -RefreshToken 'rt-secret-value'
+    It 'encrypts the token with DPAPI on Windows when tokenStore is dpapi' -Skip:(-not $IsWindows) {
+        $dp = @{ name = 'demo'; tenantId = 'tenant-a'; tokenStore = 'dpapi' }
+        Save-PimRefreshToken -Config $dp -RefreshToken 'rt-secret-value'
         Get-Content -Raw (Get-PimTokenPath 'demo') | Should -Not -Match 'rt-secret-value'
+        Read-PimRefreshToken -Config $dp | Should -Be 'rt-secret-value'
     }
     It 'restricts the token file and folder to the owner on Linux and macOS' -Skip:$IsWindows {
         Save-PimRefreshToken -Config $cfg -RefreshToken 'rt-secret-value'
@@ -402,10 +406,10 @@ Describe 'Graph token store' {
         { Connect-PimGraph -Config $cfg } | Should -Throw -ExpectedMessage '*pim login*'
         Should -Invoke -ModuleName PimCli Start-PimDeviceLogin -Times 0 -Exactly
     }
-    It 'falls back to device-code sign-in when interactive and no token is stored' {
-        Mock -ModuleName PimCli Start-PimDeviceLogin { }
+    It 'falls back to an interactive sign-in when interactive and no token is stored' {
+        Mock -ModuleName PimCli Start-PimLogin { }
         Connect-PimGraph -Config $cfg -Interactive
-        Should -Invoke -ModuleName PimCli Start-PimDeviceLogin -Times 1 -Exactly
+        Should -Invoke -ModuleName PimCli Start-PimLogin -Times 1 -Exactly
     }
     It 'logout removes only the selected profile token' {
         Save-PimRefreshToken -Config $cfg -RefreshToken 'rt'
@@ -561,7 +565,8 @@ Describe 'Agent sign-in in two steps (login -NoWait / -Wait)' {
         $d.VerificationUri | Should -Be 'https://login.microsoft.com/device'
         $path = Get-PimPendingPath 'demo'
         Test-Path $path | Should -BeTrue
-        if ($IsWindows) { Get-Content -Raw $path | Should -Not -Match 'dev-123' }
+        $acl = if ($IsWindows) { (Get-Acl -LiteralPath $path).Access } else { $null }
+        if ($IsWindows) { @($acl).Count | Should -Be 1 }
         Should -Invoke -ModuleName PimCli Invoke-PimTokenEndpoint -Times 0 -Exactly -ParameterFilter { $Endpoint -eq 'token' }
     }
     It 'finishes the sign-in later, stores the refresh token and clears the pending file' {

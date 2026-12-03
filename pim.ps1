@@ -9,12 +9,19 @@
       setup       Guided setup: finds the tenant from your e-mail, signs in and picks what to renew.
       tenant      Identify a tenant (id and name) from an e-mail, domain or GUID. No sign-in needed.
       status      List eligible items and their activation state (default).
-      login       Device-code sign-in for the profile. Needed whenever the tenant forces a new sign-in.
-                  For agents: `login -NoWait` returns the code at once; `login -Wait [-TimeoutSeconds n]` finishes it.
+                  -Short prints one line for statuslines from the local cache (no network); add -Refresh to query first.
+      login       Sign in for the profile. Opens the browser (-DeviceCode for a code, -NoBrowser to only print it).
+                  For agents: `login -NoWait` returns a device code at once; `login -Wait [-TimeoutSeconds n]` finishes it.
       activate    Activate eligible items. Without names: profile autoActivate, else all.
       renew       Activate inactive items and re-activate those expiring within the threshold.
       deactivate  Deactivate active items.
       daily       login (only if needed) + renew. Used by the logon task.
+      requests    List your activation requests that wait for an approver.
+      cancel      Cancel pending requests by name or request id.
+
+    -AutoRenew (activate, renew, daily) keeps this terminal open and renews the items once more, for the same
+    hours, 10 minutes before they end. -Renewals N (1-24) renews N times. It never renews without an end.
+    -Notify shows a desktop notification when a sign-in is needed.
       profiles    List configured profiles.
       init        Create or update a profile without prompts.
       logout      Delete the stored Graph sign-in of the profile (-Profile) or of every profile.
@@ -31,11 +38,16 @@
     pim status -Profile contoso -Json
     pim activate "Global Reader" -Hours 4 -Reason "Ticket 123"
     pim renew -All -ThresholdMinutes 90
+    pim activate "Global Reader" -Hours 4 -AutoRenew
+    pim renew -AutoRenew -Renewals 2
+    pim status -Short -All
+    pim requests
+    pim cancel "Global Reader"
 #>
 [CmdletBinding()]
 param(
     [Parameter(Position = 0)]
-    [ValidateSet('setup', 'tenant', 'status', 'login', 'activate', 'renew', 'deactivate', 'daily', 'profiles', 'init', 'logout', 'update', 'guide', 'help')]
+    [ValidateSet('setup', 'tenant', 'status', 'login', 'activate', 'renew', 'deactivate', 'daily', 'requests', 'cancel', 'profiles', 'init', 'logout', 'update', 'guide', 'help')]
     [string] $Command = 'status',
 
     [Parameter(Position = 1, ValueFromRemainingArguments)]
@@ -57,16 +69,26 @@ param(
     [switch] $Wait,
     [int] $TimeoutSeconds = 0,
     [switch] $Json,
-    [switch] $Force
+    [switch] $Force,
+    # Auto-renew: one extra renewal by default; -Renewals sets how many (and implies -AutoRenew).
+    [switch] $AutoRenew,
+    [ValidateRange(1, 24)] [int] $Renewals = 1,
+    [switch] $Short,
+    [switch] $Refresh,
+    [switch] $Notify,
+    [switch] $DeviceCode,
+    [switch] $NoBrowser,
+    [ValidateSet('file', 'dpapi')] [string] $TokenStore,
+    [ValidateSet('browser', 'devicecode')] [string] $LoginMethod
 )
 
 $ErrorActionPreference = 'Stop'
 Import-Module (Join-Path $PSScriptRoot 'PimCli.psm1') -Force
 
 function Write-PimOutput {
-    param([Parameter(Mandatory)] [object[]] $Results)
+    param([Parameter(Mandatory)] [object[]] $Results, [switch] $Compress)
     if ($Json) {
-        if ($Results.Count -eq 1) { $Results[0] | ConvertTo-Json -Depth 6 } else { , $Results | ConvertTo-Json -Depth 6 }
+        if ($Results.Count -eq 1) { $Results[0] | ConvertTo-Json -Depth 6 -Compress:$Compress } else { , $Results | ConvertTo-Json -Depth 6 -Compress:$Compress }
         return
     }
     foreach ($r in $Results) {
@@ -79,6 +101,7 @@ function Write-PimOutput {
             Format-Table -AutoSize | Out-Host
         }
         if ($r['results']) { $r.results | Select-Object Name, Action, Status, Hours, Code | Format-Table -AutoSize | Out-Host }
+        if ($r['requests']) { $r.requests | Select-Object Kind, Name, Id, Duration, Created | Format-Table -AutoSize | Out-Host }
         if ($r['profiles']) { $r.profiles | Format-Table -AutoSize | Out-Host }
         if ($r['tenants']) { $r.tenants | Select-Object Input, Name, TenantId, Domain, NamespaceType | Format-Table -AutoSize | Out-Host }
         if ($r['next']) { Write-Host ''; Write-Host 'Next:'; foreach ($line in $r.next) { Write-Host "  $line" } }
@@ -98,6 +121,19 @@ function New-ErrorResult {
 function Invoke-ProfileCommand {
     param([Parameter(Mandatory)] [string] $ProfileName)
     $config = Get-PimConfig -Profile $ProfileName
+    try { return Invoke-ProfileCommandCore -Config $config }
+    catch {
+        # Statuslines show "sign-in needed" until the next successful sign-in.
+        if ($_.Exception.PSObject.Properties.Name -contains 'ExitCode' -and $_.Exception.ExitCode -in 2, 3) {
+            try { Set-PimStateLoginRequired -ProfileName $config.name } catch { }
+        }
+        throw
+    }
+}
+
+function Invoke-ProfileCommandCore {
+    param([Parameter(Mandatory)] [System.Collections.IDictionary] $Config)
+    $config = $Config
     $hours = if ($script:HoursGiven) { $script:Hours } else { [double] $config.defaultHours }
     $reason = if ($script:Reason) { $script:Reason } else { $config.justification }
     $threshold = if ($script:ThresholdGiven) { $script:ThresholdMinutes } else { [int] $config.renewThresholdMinutes }
@@ -109,7 +145,12 @@ function Invoke-ProfileCommand {
                 # Agents: get the code now, finish later with `pim login -Wait` (any process).
                 $device = Start-PimPendingLogin -Config $config
                 $who = if ($config.account) { " as $($config.account)" } else { '' }
-                $azureNote = if ('azure' -in @($config.sources)) { ' Azure resource roles also need: az login --tenant ' + $config.tenantId + ' --use-device-code.' } else { '' }
+                $helped = @()
+                if (-not $NoBrowser) {
+                    if (Copy-PimText $device.UserCode) { $helped += 'The code is on the clipboard.' }
+                    if (Open-PimUrl $device.VerificationUri) { $helped += 'The sign-in page is open in the browser.' }
+                }
+                $helpText = if ($helped) { ' ' + ($helped -join ' ') } else { '' }
                 return @{
                     ok              = $true
                     code            = 0
@@ -118,7 +159,7 @@ function Invoke-ProfileCommand {
                     userCode        = $device.UserCode
                     verificationUri = $device.VerificationUri
                     expiresAt       = $device.ExpiresOn.ToString('o')
-                    message         = "Open $($device.VerificationUri) and enter the code $($device.UserCode) to sign in$who. The code expires at $($device.ExpiresOn.ToLocalTime().ToString('HH:mm')). Then run: pim login -Wait $profileArg.$azureNote"
+                    message         = "Open $($device.VerificationUri) and enter the code $($device.UserCode) to sign in$who. The code expires at $($device.ExpiresOn.ToLocalTime().ToString('HH:mm')).$helpText Then run: pim login -Wait $profileArg."
                 }
             }
             if ($Wait) {
@@ -126,18 +167,46 @@ function Invoke-ProfileCommand {
                 if (-not $done) {
                     return @{ ok = $false; code = 2; profile = $config.name; pending = $true; error = 'LoginPending'; message = "Still waiting for the code to be entered. Run again: pim login -Wait $profileArg" }
                 }
+                Set-PimStateLoginRequired -ProfileName $config.name -Value $false
                 $principal = Get-PimPrincipal -Config $config
                 return @{ ok = $true; code = 0; profile = $config.name; account = $principal.Upn; message = "Signed in as $($principal.Upn)." }
             }
             Connect-Pim -Config $config -Interactive -Force:$Force
+            Set-PimStateLoginRequired -ProfileName $config.name -Value $false
             $principal = Get-PimPrincipal -Config $config
             return @{ ok = $true; code = 0; profile = $config.name; account = $principal.Upn; message = "Signed in as $($principal.Upn)." }
         }
         'status' {
+            if ($Short -and -not $Refresh) {
+                return @{ ok = $true; code = 0; profile = $config.name; short = (Format-PimShortStatus -ProfileName $config.name -State (Read-PimState $config.name)) }
+            }
             Connect-Pim -Config $config
             $principal = Get-PimPrincipal -Config $config
             $inv = Get-PimItems -Config $config -PrincipalId $principal.Id
+            Save-PimState -ProfileName $config.name -Items @($inv.Items)
+            if ($Short) {
+                return @{ ok = $true; code = 0; profile = $config.name; short = (Format-PimShortStatus -ProfileName $config.name -State (Read-PimState $config.name)) }
+            }
             return @{ ok = $true; code = 0; profile = $config.name; account = $principal.Upn; items = @($inv.Items); warnings = @($inv.Warnings); message = "Account: $($principal.Upn) | tenant $($config.tenantId)" }
+        }
+        'requests' {
+            Connect-Pim -Config $config
+            $principal = Get-PimPrincipal -Config $config
+            $inv = Get-PimItems -Config $config -PrincipalId $principal.Id
+            $pending = Get-PimPendingRequests -Config $config -Items @($inv.Items)
+            $message = if ($pending.Requests) { "$(@($pending.Requests).Count) request(s) wait for approval. Cancel with: pim cancel `"<name or id>`"" } else { 'No requests wait for approval.' }
+            return @{ ok = $true; code = 0; profile = $config.name; account = $principal.Upn; requests = @($pending.Requests); warnings = @($inv.Warnings) + @($pending.Warnings); message = $message }
+        }
+        'cancel' {
+            if (-not $Name) { throw 'Name the request to cancel (or its id). List them with: pim requests' }
+            Connect-Pim -Config $config
+            $principal = Get-PimPrincipal -Config $config
+            $inv = Get-PimItems -Config $config -PrincipalId $principal.Id
+            $pending = Get-PimPendingRequests -Config $config -Items @($inv.Items)
+            $chosen = Select-PimRequests -Requests @($pending.Requests) -Names $Name
+            $results = @(foreach ($r in $chosen) { Invoke-PimCancelRequest -Request $r -TenantId $config.tenantId })
+            $worst = [int] (($results | Measure-Object -Property ExitCode -Maximum).Maximum)
+            return @{ ok = ($worst -eq 0); code = $worst; profile = $config.name; account = $principal.Upn; results = $results; warnings = @($pending.Warnings) }
         }
         default {
             Connect-Pim -Config $config -Interactive:($Command -eq 'daily')
@@ -162,13 +231,16 @@ function Invoke-ProfileCommand {
                     }
                 })
             $worst = [int] (($results | Measure-Object -Property ExitCode -Maximum).Maximum)
+            Save-PimState -ProfileName $config.name -Items (Update-PimItemsFromResults -Items @($inv.Items) -Results $results)
+            if ($script:AutoRenewOn -and $Command -ne 'deactivate') {
+                $script:AutoRenewContexts.Add(@{ Config = $config; Names = @($targets | ForEach-Object { $_.Name }); Hours = $hours; Justification = $reason })
+            }
             return @{ ok = ($worst -eq 0); code = $worst; profile = $config.name; account = $principal.Upn; results = $results; warnings = @($inv.Warnings) }
         }
     }
 }
 
-$script:InstallerUrl = 'https://raw.githubusercontent.com/niusnet/pim-cli/main/install.ps1'
-$script:InstallerShUrl = 'https://raw.githubusercontent.com/niusnet/pim-cli/main/install.sh'
+$script:ArchiveUrl = 'https://github.com/niusnet/pim-cli/archive/refs/heads/main.zip'
 
 function Read-PimValue {
     <# Prompts the user. With -Json (agents) it fails instead, so automation never blocks on input. #>
@@ -282,20 +354,37 @@ function Invoke-PimUpdate {
         if ($LASTEXITCODE -ne 0) { throw "git pull failed in $PSScriptRoot." }
         return @{ ok = $true; code = 0; message = "Updated the git clone at $PSScriptRoot." }
     }
-    if ($IsWindows) {
-        $installer = Invoke-RestMethod -Uri $script:InstallerUrl -TimeoutSec 60 -ErrorAction Stop
-        & ([scriptblock]::Create($installer))
+    # Download the archive and run the installer from the extracted files: no piped or in-memory script.
+    $appDir = if ($IsWindows) { Join-Path $env:LOCALAPPDATA 'pim-cli\app' }
+    else { Join-Path $(if ($env:XDG_DATA_HOME) { $env:XDG_DATA_HOME } else { Join-Path $HOME '.local/share' }) 'pim-cli/app' }
+    $work = Join-Path ([IO.Path]::GetTempPath()) ('pim-cli-' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $work -Force | Out-Null
+    try {
+        $zip = Join-Path $work 'pim-cli.zip'
+        Invoke-WebRequest -Uri $script:ArchiveUrl -OutFile $zip -TimeoutSec 120 -ErrorAction Stop
+        [IO.Compression.ZipFile]::ExtractToDirectory($zip, (Join-Path $work 'x'))
+        $extracted = Get-ChildItem -LiteralPath (Join-Path $work 'x') -Directory | Select-Object -First 1
+        if (-not $extracted -or -not (Test-Path -LiteralPath (Join-Path $extracted.FullName 'pim.ps1'))) { throw 'The download does not contain pim.ps1.' }
+        $parent = Split-Path -Parent $appDir
+        if (-not (Test-Path -LiteralPath $parent)) { New-Item -ItemType Directory -Path $parent -Force | Out-Null }
+        if (Test-Path -LiteralPath $appDir) { Remove-Item -LiteralPath $appDir -Recurse -Force }
+        Move-Item -LiteralPath $extracted.FullName -Destination $appDir
     }
+    finally { Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue }
+    if ($IsWindows) { & (Join-Path $appDir 'install.ps1') }
     else {
-        & bash -c "curl -fsSL '$script:InstallerShUrl' | bash"
+        & bash (Join-Path $appDir 'install.sh')
         if ($LASTEXITCODE -ne 0) { throw 'The installer failed.' }
     }
-    return @{ ok = $true; code = 0; message = 'pim-cli updated to the latest version.' }
+    return @{ ok = $true; code = 0; message = "pim-cli updated to the latest version in $appDir." }
 }
 
 $script:AutoActivateGiven = $PSBoundParameters.ContainsKey('AutoActivate')
 $script:HoursGiven = $PSBoundParameters.ContainsKey('Hours')
 $script:ThresholdGiven = $PSBoundParameters.ContainsKey('ThresholdMinutes')
+$script:AutoRenewOn = $AutoRenew -or $PSBoundParameters.ContainsKey('Renewals')
+$script:AutoRenewContexts = [System.Collections.Generic.List[object]]::new()
+Set-PimLoginOptions -DeviceCode:$DeviceCode -NoBrowser:$NoBrowser -Notify:$Notify -TimeoutSeconds $TimeoutSeconds -InfoToStderr:$Json
 
 $results = [System.Collections.Generic.List[object]]::new()
 try {
@@ -329,6 +418,8 @@ try {
             # A domain or e-mail is accepted and resolved to the tenant GUID.
             if ($TenantId) { $settings.tenantId = (Resolve-PimTenantId $TenantId) }
             if ($ClientId) { $settings.clientId = $ClientId }
+            if ($TokenStore) { $settings.tokenStore = $TokenStore }
+            if ($LoginMethod) { $settings.loginMethod = $LoginMethod }
             if ($Account) { $settings.account = $Account }
             if ($Sources) { $settings.sources = @($Sources) }
             if ($script:HoursGiven) { $settings.defaultHours = $Hours }
@@ -356,8 +447,9 @@ try {
             $results.Add(@{ ok = $true; code = 0; profiles = $removed; message = "Graph sign-in removed for: $(if ($removed) { $removed -join ', ' } else { 'none' }). Azure CLI sessions are untouched (use az logout)." })
         }
         default {
+            if ($script:AutoRenewOn -and $Command -notin 'activate', 'renew', 'daily') { throw '-AutoRenew works with activate, renew and daily.' }
             $profileNames = if ($All) {
-                if ($Command -notin 'status', 'renew', 'daily') { throw '-All only works with status, renew and daily.' }
+                if ($Command -notin 'status', 'renew', 'daily', 'requests') { throw '-All only works with status, renew, daily and requests.' }
                 Get-PimProfileNames
             }
             else { @((Get-PimConfig -Profile $Profile).name) }
@@ -375,6 +467,39 @@ catch {
     $results.Add((New-ErrorResult $_ $Profile))
 }
 
-Write-PimOutput -Results $results.ToArray()
+# Statusline: plain text on stdout only.
+if ($Short -and -not $Json -and $Command -eq 'status') {
+    $lines = @($results | ForEach-Object { if ($_['short']) { $_.short } elseif ($_['profile']) { "$($_.profile): error" } else { 'pim: error' } })
+    [Console]::Out.WriteLine(($lines -join ' | '))
+    exit 0
+}
+
+if ($script:AutoRenewOn -and $script:AutoRenewContexts.Count -gt 0) {
+    # Report the activation now, then stay in the foreground for the requested renewals only.
+    Write-PimOutput -Results $results.ToArray() -Compress
+    $cycleCodes = [System.Collections.Generic.List[int]]::new()
+    $cycleCodes.Add([int] (($results | ForEach-Object { $_.code } | Measure-Object -Maximum).Maximum))
+    $results.Clear()
+    $summary = Invoke-PimAutoRenew -Contexts $script:AutoRenewContexts.ToArray() -Renewals $Renewals -OnCycle {
+        param($record)
+        $cycleCodes.Add([int] $record.code)
+        Write-PimOutput -Results @($record) -Compress
+    }
+    $stopped = @($summary | Where-Object { $_.Stopped -and $_.Stopped -ne 'NothingActive' })
+    $text = (@($summary | ForEach-Object { "$($_.Profile): $($_.Renewals) renewal(s)$(if ($_.Stopped) { " - stopped: $($_.Stopped)" })" }) -join '; ')
+    $worstCycle = [int] (($cycleCodes | Measure-Object -Maximum).Maximum)
+    $code = if ($stopped) { [math]::Max(1, $worstCycle) } else { $worstCycle }
+    $results.Add(@{ ok = ($code -eq 0); code = [int] $code; autoRenew = @($summary); message = "Auto-renew finished. $text" })
+}
+
 $exitCode = [int] (($results | ForEach-Object { $_.code } | Measure-Object -Maximum).Maximum)
+if ($Notify -and $exitCode -in 2, 3) {
+    $who = @($results | Where-Object { $_.code -in 2, 3 } | ForEach-Object { $_['profile'] } | Where-Object { $_ }) -join ', '
+    if (Show-PimNotification -Title 'pim: sign-in needed' -Text "Run: pim login$(if ($who) { " ($who)" })") {
+        # Keep the notification on screen for a few seconds before the process exits.
+        foreach ($i in 1..16) { Invoke-PimUiPump; Start-Sleep -Milliseconds 500 }
+        Close-PimNotification
+    }
+}
+Write-PimOutput -Results $results.ToArray() -Compress:$script:AutoRenewOn
 exit $exitCode
