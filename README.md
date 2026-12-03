@@ -1,0 +1,125 @@
+# pim-cli
+
+Activate and renew Microsoft Entra Privileged Identity Management (PIM) assignments from the console, in any tenant, with any number of accounts. Works for people and for coding agents.
+
+It covers the three kinds of PIM assignment:
+
+- Entra directory roles (for example Global Reader)
+- PIM for Groups (for example a group that grants Azure access)
+- Azure resource roles on management groups, subscriptions and resources
+
+Windows only for now (the sign-in is stored with Windows DPAPI).
+
+## Install
+
+Run in PowerShell (5.1 or 7):
+
+```powershell
+irm https://raw.githubusercontent.com/niusnet/pim-cli/main/install.ps1 | iex
+```
+
+This downloads pim-cli to `%LOCALAPPDATA%\pim-cli\app`, adds the `pim` command to your PATH (`~/.local/bin`) and, when Claude Code is installed, adds the agent skill. Open a new terminal afterwards.
+
+`pim` needs PowerShell 7.2+ (`winget install --id Microsoft.PowerShell -e`). The Azure CLI is only needed for Azure resource roles.
+
+Installer options:
+
+```powershell
+$install = [scriptblock]::Create((irm https://raw.githubusercontent.com/niusnet/pim-cli/main/install.ps1))
+& $install -LogonTask    # also run "pim daily -All" one minute after you sign in to Windows
+& $install -Uninstall    # remove everything except your profiles and sign-ins
+```
+
+Update later with `pim update`.
+
+## Set up a tenant
+
+```powershell
+pim setup
+```
+
+The setup asks for your work e-mail and does the rest:
+
+1. Finds the tenant from the e-mail domain and shows its name and ID. Type another domain or tenant ID if your account is a guest in a client tenant.
+2. Suggests a profile name (`contoso` for `contoso.com`).
+3. Signs you in with a device code (valid for about 15 minutes).
+4. Lists what you are eligible for and asks which items `pim renew` keeps active.
+
+Run it once per tenant or account. Each one becomes a profile.
+
+To look up a tenant without signing in:
+
+```powershell
+pim tenant user@contoso.com     # or a domain, or a tenant GUID
+```
+
+## Daily use
+
+```powershell
+pim status                      # what you have and how long it lasts
+pim renew                       # activate the profile's items, re-activate those about to expire
+pim activate "Global Reader" -Hours 4 -Reason "Ticket 123"
+pim deactivate "Global Reader"
+pim renew -All                  # every profile
+pim status -Profile fabrikam    # another profile
+```
+
+Names match exactly first, then by substring. If the role policy rejects the requested duration, shorter ones are tried.
+
+Many tenants require a new sign-in every day. When that happens, commands stop with exit code 2 and `pim login` shows a new code. `pim daily` does both steps for you.
+
+## Profiles
+
+Profiles live in `%APPDATA%\pim-cli\config.json` (override with `PIM_CLI_CONFIG`). `pim setup` writes them; `pim init` does the same without prompts:
+
+```powershell
+pim init -Profile contoso -TenantId contoso.com -Account me@contoso.com -Sources entra,groups -AutoActivate "Global Reader" -Default
+pim profiles
+```
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `tenantId` | | Tenant GUID (`-TenantId` also accepts a domain) |
+| `account` | | Your account, shown in messages |
+| `sources` | entra, groups, azure | Assignment types to query |
+| `autoActivate` | all eligible | Items that `renew` and `activate` use when no names are given |
+| `defaultHours` | 8 | Activation length |
+| `justification` | Daily work | Reason sent with each activation |
+| `renewThresholdMinutes` | 60 | `renew` re-activates items with less time left |
+| `clientId` | Microsoft Graph Command Line Tools | Public client used to sign in |
+
+## Sign-in
+
+`pim` signs in with the OAuth device-code flow against the tenant of the profile, using the Microsoft Graph Command Line Tools public client (`14d82eec-204b-4c2f-b7e8-296a70dab67e`, the same app as Microsoft Graph PowerShell). The refresh token is stored per profile in `%APPDATA%\pim-cli\tokens`, encrypted with DPAPI for the current Windows user, so it never leaves the machine. Other commands refresh it silently over HTTP and fail fast instead of prompting.
+
+The first sign-in asks for consent to these delegated permissions: `RoleEligibilitySchedule.Read.Directory`, `RoleAssignmentSchedule.ReadWrite.Directory`, `PrivilegedEligibilitySchedule.Read.AzureADGroup`, `PrivilegedAssignmentSchedule.ReadWrite.AzureADGroup`. Some need admin consent. If your tenant blocks the Graph Command Line Tools app, register your own public client app with those permissions and set it with `pim init -Profile x -ClientId <app-id>`.
+
+Azure resource roles use the Azure CLI sign-in for that tenant (`az login --tenant <id>`); `pim login` runs it when needed.
+
+## Exit codes
+
+| Code | Meaning |
+|---|---|
+| 0 | OK |
+| 1 | Error |
+| 2 | Sign-in required (`pim login`) |
+| 3 | MFA required (`pim login`) |
+| 4 | Activation pending approval |
+
+With `-All`, the exit code is the highest one of all profiles.
+
+## Agents
+
+Agents call commands with `-Json` and branch on the exit code. On exit 2 or 3 they start `pim login` in the background and show the device code to the user. `setup` and `tenant` never wait for input when `-Json` is given. The Claude Code skill is in [`skills/pim/SKILL.md`](skills/pim/SKILL.md); the installer copies it to `~/.claude/skills/pim`.
+
+## Development
+
+```powershell
+git clone https://github.com/niusnet/pim-cli.git
+pwsh -File .\pim-cli\install.ps1          # the command then points at the clone; pim update runs git pull
+pwsh -NoProfile -Command 'Import-Module Pester -MinimumVersion 5.6; Invoke-Pester .\pim-cli\tests'
+```
+
+## License
+
+MIT
