@@ -16,7 +16,8 @@
     - Installs the agent skill to ~/.agents/skills/pim and to the skills folder of each installed agent
       (Claude Code, Codex, OpenCode, Copilot, Gemini, Cursor, Pi, Factory).
     - With -LogonTask, registers a scheduled task that runs `pim daily -All` one minute after logon. A logon task is
-      persistence that endpoint protection may report; leave it off on machines you do not manage.
+      persistence that endpoint protection may report; leave it off on machines you do not manage. A task that
+      already exists is refreshed on every install or update.
     - The commands call `pwsh -NoProfile -File` without changing the execution policy (the default RemoteSigned
       runs these files, which carry no download mark).
     - With -Uninstall, removes all of the above. Profiles and sign-ins in %APPDATA%\pim-cli are kept.
@@ -148,8 +149,9 @@ if (-not (Get-Command az -ErrorAction SilentlyContinue)) {
     Write-Step 'Azure CLI not found: fine for Entra roles and PIM groups; needed only for Azure resource roles.'
 }
 
-# 6. Optional logon task.
-if ($LogonTask) {
+# 6. Optional logon task. An existing task is refreshed too, so updates replace an outdated action.
+$existingTask = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+if ($LogonTask -or $existingTask) {
     $pwshPath = if ($pwsh) { $pwsh.Source } else { 'pwsh.exe' }
     $wt = Get-Command wt.exe -ErrorAction SilentlyContinue
     if ($wt) {
