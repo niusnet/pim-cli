@@ -58,7 +58,9 @@ else {
     $zip = "$work.zip"
     Write-Step "downloading $repo ($Ref)"
     Invoke-WebRequest -Uri "https://github.com/$repo/archive/refs/heads/$Ref.zip" -OutFile $zip -UseBasicParsing
-    Expand-Archive -LiteralPath $zip -DestinationPath $work -Force
+    # .NET directly: Expand-Archive can resolve to an incompatible module version when 5.1 and 7 share PSModulePath.
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    [IO.Compression.ZipFile]::ExtractToDirectory($zip, $work)
     $extracted = Get-ChildItem -LiteralPath $work -Directory | Select-Object -First 1
     if (-not $extracted -or -not (Test-Path -LiteralPath (Join-Path $extracted.FullName 'pim.ps1'))) { throw 'Downloaded archive does not contain pim.ps1.' }
     $parent = Split-Path -Parent $appDir
