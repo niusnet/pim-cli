@@ -87,6 +87,7 @@ Import-Module (Join-Path $PSScriptRoot 'PimCli.psm1') -Force
 
 function Write-PimOutput {
     param([Parameter(Mandatory)] [object[]] $Results, [switch] $Compress)
+    Complete-PimProgress
     if ($Json) {
         if ($Results.Count -eq 1) { $Results[0] | ConvertTo-Json -Depth 6 -Compress:$Compress } else { , $Results | ConvertTo-Json -Depth 6 -Compress:$Compress }
         return
@@ -97,10 +98,16 @@ function Write-PimOutput {
         if ($r['items']) {
             $r.items | Select-Object Kind, Name, Active,
             @{ n = 'MinutesLeft'; e = { if ($_.Permanent) { 'permanent' } elseif ($_.Active) { Get-PimRemainingMinutes $_.ActiveEnd } } },
+            @{ n = 'ExpiresAt'; e = { if ($_.Permanent) { 'permanent' } elseif ($_.Active) { Format-PimLocalTime $_.ActiveEnd } } },
             @{ n = 'EligibleUntil'; e = { if ($_.EligibilityEnd) { ([datetimeoffset] $_.EligibilityEnd).ToLocalTime().ToString('yyyy-MM-dd') } else { 'permanent' } } } |
             Format-Table -AutoSize | Out-Host
         }
-        if ($r['results']) { $r.results | Select-Object Name, Action, Status, Hours, Code | Format-Table -AutoSize | Out-Host }
+        if ($r['results']) {
+            $r.results | Select-Object Name, Action, Status, Hours,
+            @{ n = 'MinutesLeft'; e = { if ($_.PSObject.Properties.Name -contains 'ActiveEnd' -and $_.ActiveEnd) { Get-PimRemainingMinutes $_.ActiveEnd } } },
+            @{ n = 'ExpiresAt'; e = { if ($_.PSObject.Properties.Name -contains 'ActiveEnd' -and $_.ActiveEnd) { Format-PimLocalTime $_.ActiveEnd } } },
+            Code | Format-Table -AutoSize | Out-Host
+        }
         if ($r['requests']) { $r.requests | Select-Object Kind, Name, Id, Duration, Created | Format-Table -AutoSize | Out-Host }
         if ($r['profiles']) { $r.profiles | Format-Table -AutoSize | Out-Host }
         if ($r['tenants']) { $r.tenants | Select-Object Input, Name, TenantId, Domain, NamespaceType | Format-Table -AutoSize | Out-Host }
@@ -180,50 +187,73 @@ function Invoke-ProfileCommandCore {
             if ($Short -and -not $Refresh) {
                 return @{ ok = $true; code = 0; profile = $config.name; short = (Format-PimShortStatus -ProfileName $config.name -State (Read-PimState $config.name)) }
             }
+            Write-PimPhaseProgress -Status 'Connecting' -RangeStart 0 -RangeEnd 10 -Done 0 -Total 1
             Connect-Pim -Config $config
+            Write-PimPhaseProgress -Status 'Identifying account' -RangeStart 10 -RangeEnd 15 -Done 0 -Total 1
             $principal = Get-PimPrincipal -Config $config
-            $inv = Get-PimItems -Config $config -PrincipalId $principal.Id
+            $inv = Get-PimItems -Config $config -PrincipalId $principal.Id -ProgressStart 15 -ProgressEnd 95
+            Write-PimPhaseProgress -Status 'Saving state' -RangeStart 95 -RangeEnd 100 -Done 0 -Total 1
             Save-PimState -ProfileName $config.name -Items @($inv.Items)
+            Write-PimPhaseProgress -Status 'Done' -RangeStart 95 -RangeEnd 100 -Done 1 -Total 1
             if ($Short) {
                 return @{ ok = $true; code = 0; profile = $config.name; short = (Format-PimShortStatus -ProfileName $config.name -State (Read-PimState $config.name)) }
             }
             return @{ ok = $true; code = 0; profile = $config.name; account = $principal.Upn; items = @($inv.Items); warnings = @($inv.Warnings); message = "Account: $($principal.Upn) | tenant $($config.tenantId)" }
         }
         'requests' {
+            Write-PimPhaseProgress -Status 'Connecting' -RangeStart 0 -RangeEnd 10 -Done 0 -Total 1
             Connect-Pim -Config $config
+            Write-PimPhaseProgress -Status 'Identifying account' -RangeStart 10 -RangeEnd 15 -Done 0 -Total 1
             $principal = Get-PimPrincipal -Config $config
-            $inv = Get-PimItems -Config $config -PrincipalId $principal.Id
-            $pending = Get-PimPendingRequests -Config $config -Items @($inv.Items)
+            $inv = Get-PimItems -Config $config -PrincipalId $principal.Id -ProgressStart 15 -ProgressEnd 65
+            $pending = Get-PimPendingRequests -Config $config -Items @($inv.Items) -ProgressStart 65 -ProgressEnd 100
             $message = if ($pending.Requests) { "$(@($pending.Requests).Count) request(s) wait for approval. Cancel with: pim cancel `"<name or id>`"" } else { 'No requests wait for approval.' }
             return @{ ok = $true; code = 0; profile = $config.name; account = $principal.Upn; requests = @($pending.Requests); warnings = @($inv.Warnings) + @($pending.Warnings); message = $message }
         }
         'cancel' {
             if (-not $Name) { throw 'Name the request to cancel (or its id). List them with: pim requests' }
+            Write-PimPhaseProgress -Status 'Connecting' -RangeStart 0 -RangeEnd 10 -Done 0 -Total 1
             Connect-Pim -Config $config
+            Write-PimPhaseProgress -Status 'Identifying account' -RangeStart 10 -RangeEnd 15 -Done 0 -Total 1
             $principal = Get-PimPrincipal -Config $config
-            $inv = Get-PimItems -Config $config -PrincipalId $principal.Id
-            $pending = Get-PimPendingRequests -Config $config -Items @($inv.Items)
+            $inv = Get-PimItems -Config $config -PrincipalId $principal.Id -ProgressStart 15 -ProgressEnd 45
+            $pending = Get-PimPendingRequests -Config $config -Items @($inv.Items) -ProgressStart 45 -ProgressEnd 75
             $chosen = Select-PimRequests -Requests @($pending.Requests) -Names $Name
-            $results = @(foreach ($r in $chosen) { Invoke-PimCancelRequest -Request $r -TenantId $config.tenantId })
+            $results = @(for ($i = 0; $i -lt $chosen.Count; $i++) {
+                    $r = $chosen[$i]
+                    Write-PimPhaseProgress -Status "Canceling $($r.Name) ($($i + 1)/$($chosen.Count))" -RangeStart 75 -RangeEnd 100 -Done $i -Total $chosen.Count
+                    Invoke-PimCancelRequest -Request $r -TenantId $config.tenantId
+                })
+            Write-PimPhaseProgress -Status 'Done' -RangeStart 75 -RangeEnd 100 -Done 1 -Total 1
             $worst = [int] (($results | Measure-Object -Property ExitCode -Maximum).Maximum)
             return @{ ok = ($worst -eq 0); code = $worst; profile = $config.name; account = $principal.Upn; results = $results; warnings = @($pending.Warnings) }
         }
         default {
+            Write-PimPhaseProgress -Status 'Connecting' -RangeStart 0 -RangeEnd 10 -Done 0 -Total 1
             Connect-Pim -Config $config -Interactive:($Command -eq 'daily')
+            Write-PimPhaseProgress -Status 'Identifying account' -RangeStart 10 -RangeEnd 15 -Done 0 -Total 1
             $principal = Get-PimPrincipal -Config $config
-            $inv = Get-PimItems -Config $config -PrincipalId $principal.Id
+            $inv = Get-PimItems -Config $config -PrincipalId $principal.Id -ProgressStart 15 -ProgressEnd 60
             $items = @($inv.Items)
             if ($Command -eq 'deactivate') { $items = @($items | Where-Object { $_.Active -and -not $_.Permanent }) }
             if (-not $items) {
+                Write-PimPhaseProgress -Status 'Done' -RangeStart 60 -RangeEnd 100 -Done 1 -Total 1
                 return @{ ok = $true; code = 0; profile = $config.name; account = $principal.Upn; results = @(); warnings = @($inv.Warnings); message = 'Nothing to do: no matching eligible items.' }
             }
             $targets = Select-PimTargets -Items $items -Names $Name -AutoActivate $config.autoActivate
-            $results = @(foreach ($item in $targets) {
+            $verb = switch ($Command) {
+                'activate' { 'Activating' }
+                'deactivate' { 'Deactivating' }
+                default { 'Renewing' }
+            }
+            $results = @(for ($i = 0; $i -lt $targets.Count; $i++) {
+                    $item = $targets[$i]
+                    Write-PimPhaseProgress -Status "$verb $($item.Name) ($($i + 1)/$($targets.Count))" -RangeStart 60 -RangeEnd 98 -Done $i -Total $targets.Count
                     # Azure role requests must use the principal id recorded on the eligibility.
                     $principalId = if ($item.PSObject.Properties.Name -contains 'PrincipalId' -and $item.PrincipalId) { $item.PrincipalId } else { $principal.Id }
                     switch ($Command) {
                         'activate' {
-                            if ($item.Active) { New-PimResult $item.Name 'activate' 'AlreadyActive' $null $null 0 }
+                            if ($item.Active) { New-PimResult $item.Name 'activate' 'AlreadyActive' $null $null 0 (Get-PimProp $item 'ActiveEnd') }
                             else { Invoke-PimActivate -Item $item -PrincipalId $principalId -Hours $hours -Justification $reason -TenantId $config.tenantId }
                         }
                         'deactivate' { Invoke-PimDeactivate -Item $item -PrincipalId $principalId -TenantId $config.tenantId }
@@ -231,7 +261,9 @@ function Invoke-ProfileCommandCore {
                     }
                 })
             $worst = [int] (($results | Measure-Object -Property ExitCode -Maximum).Maximum)
+            Write-PimPhaseProgress -Status 'Saving state' -RangeStart 98 -RangeEnd 100 -Done 0 -Total 1
             Save-PimState -ProfileName $config.name -Items (Update-PimItemsFromResults -Items @($inv.Items) -Results $results)
+            Write-PimPhaseProgress -Status 'Done' -RangeStart 98 -RangeEnd 100 -Done 1 -Total 1
             if ($script:AutoRenewOn -and $Command -ne 'deactivate') {
                 $script:AutoRenewContexts.Add(@{ Config = $config; Names = @($targets | ForEach-Object { $_.Name }); Hours = $hours; Justification = $reason; ExpectedEnd = [datetime]::UtcNow.AddHours($hours) })
             }
@@ -246,6 +278,7 @@ function Read-PimValue {
     <# Prompts the user. With -Json (agents) it fails instead, so automation never blocks on input. #>
     param([Parameter(Mandatory)] [string] $Prompt)
     if ($Json) { throw "Missing input: $Prompt. Pass it as a parameter (see: pim help)." }
+    Complete-PimProgress
     $value = Read-Host $Prompt
     if (-not $value) { throw "No value entered for: $Prompt." }
     return $value.Trim()
@@ -260,12 +293,17 @@ function Format-PimTenant {
 function Invoke-PimSetup {
     # 1. Account and tenant: the tenant comes from the e-mail domain unless another one is given.
     $account = if ($Account) { $Account.Trim() } else { Read-PimValue 'Work account (e-mail)' }
+    Write-PimPhaseProgress -Status 'Resolving tenant' -RangeStart 0 -RangeEnd 15 -Done 0 -Total 1
     $tenant = Resolve-PimTenant $(if ($TenantId) { $TenantId } else { $account })
+    Complete-PimProgress
     Write-Host "Tenant: $(Format-PimTenant $tenant)"
     if (-not $TenantId -and -not $Json) {
+        Complete-PimProgress
         $other = Read-Host 'Press Enter to use it, or type another domain or tenant GUID (for example a client tenant where you are a guest)'
         if ($other) {
+            Write-PimPhaseProgress -Status 'Resolving tenant' -RangeStart 0 -RangeEnd 15 -Done 0 -Total 1
             $tenant = Resolve-PimTenant $other
+            Complete-PimProgress
             Write-Host "Tenant: $(Format-PimTenant $tenant)"
         }
     }
@@ -276,6 +314,7 @@ function Invoke-PimSetup {
     elseif ($existing) { $existing }
     else {
         $suggested = Get-PimSuggestedProfileName -Domain $tenant.Domain -TenantName $tenant.Name -Existing @(Get-PimProfileNames)
+        Complete-PimProgress
         $answer = if ($Json) { $null } else { Read-Host "Profile name [$suggested]" }
         if ($answer) { $answer.Trim() } else { $suggested }
     }
@@ -285,6 +324,7 @@ function Invoke-PimSetup {
     else {
         $list = @('entra', 'groups')
         if (-not $Json -and (Get-Command az -ErrorAction SilentlyContinue)) {
+            Complete-PimProgress
             $azAnswer = Read-Host 'Also manage Azure resource roles on subscriptions (uses the Azure CLI sign-in)? [y/N]'
             if ($azAnswer -match '^(y|s)') { $list += 'azure' }
         }
@@ -299,8 +339,12 @@ function Invoke-PimSetup {
     $config = Get-PimConfig -Profile $profileName
 
     # 4. Sign in and read what the account can activate.
+    Set-PimProgressProfile -ProfileName $profileName
+    Write-PimPhaseProgress -Status 'Connecting' -RangeStart 15 -RangeEnd 30 -Done 0 -Total 1
     Connect-Pim -Config $config -Interactive -Force:$Force
+    Write-PimPhaseProgress -Status 'Identifying account' -RangeStart 30 -RangeEnd 40 -Done 0 -Total 1
     $principal = Get-PimPrincipal -Config $config
+    Complete-PimProgress
     Write-Host "Signed in as $($principal.Upn)."
     if (Test-PimGraphSources $config) {
         try {
@@ -309,7 +353,8 @@ function Invoke-PimSetup {
         }
         catch { }
     }
-    $inventory = Get-PimItems -Config $config -PrincipalId $principal.Id
+    $inventory = Get-PimItems -Config $config -PrincipalId $principal.Id -ProgressStart 40 -ProgressEnd 100
+    Complete-PimProgress
     foreach ($warning in @($inventory.Warnings)) { if ($warning) { Write-Warning $warning } }
     $items = @($inventory.Items)
 
@@ -324,6 +369,7 @@ function Invoke-PimSetup {
             Write-Host ("  {0}. [{1}] {2}{3}" -f ($i + 1), $items[$i].Kind, $items[$i].Name, $state)
         }
         while ($true) {
+            Complete-PimProgress
             $selection = Read-Host 'Which ones should "pim renew" keep active? Numbers like 1,3 or 2-4, or Enter for all'
             try { $indexes = ConvertFrom-PimSelection -Text $selection -Count $items.Count; break }
             catch { Write-Host $_.Exception.Message -ForegroundColor Yellow }
@@ -361,7 +407,9 @@ function Invoke-PimUpdate {
     New-Item -ItemType Directory -Path $work -Force | Out-Null
     try {
         $zip = Join-Path $work 'pim-cli.zip'
+        Write-PimProgress -Status 'Downloading update' -Percent 15
         Invoke-WebRequest -Uri $script:ArchiveUrl -OutFile $zip -TimeoutSec 120 -ErrorAction Stop
+        Write-PimProgress -Status 'Extracting update' -Percent 55
         [IO.Compression.ZipFile]::ExtractToDirectory($zip, (Join-Path $work 'x'))
         $extracted = Get-ChildItem -LiteralPath (Join-Path $work 'x') -Directory | Select-Object -First 1
         if (-not $extracted -or -not (Test-Path -LiteralPath (Join-Path $extracted.FullName 'pim.ps1'))) { throw 'The download does not contain pim.ps1.' }
@@ -371,6 +419,7 @@ function Invoke-PimUpdate {
         Move-Item -LiteralPath $extracted.FullName -Destination $appDir
     }
     finally { Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue }
+    Write-PimProgress -Status 'Installing update' -Percent 85
     if ($IsWindows) { & (Join-Path $appDir 'install.ps1') }
     else {
         & bash (Join-Path $appDir 'install.sh')
@@ -385,6 +434,8 @@ $script:ThresholdGiven = $PSBoundParameters.ContainsKey('ThresholdMinutes')
 $script:AutoRenewOn = $AutoRenew -or $PSBoundParameters.ContainsKey('Renewals')
 $script:AutoRenewContexts = [System.Collections.Generic.List[object]]::new()
 Set-PimLoginOptions -DeviceCode:$DeviceCode -NoBrowser:$NoBrowser -Notify:$Notify -TimeoutSeconds $TimeoutSeconds -InfoToStderr:$Json
+$showProgress = (-not $Json) -and (-not ($Short -and $Command -eq 'status')) -and (-not [Console]::IsOutputRedirected) -and ($Command -notin 'help', 'guide', 'profiles')
+Set-PimProgressOptions -Enabled $showProgress -Activity "pim $Command"
 
 $results = [System.Collections.Generic.List[object]]::new()
 try {
@@ -431,8 +482,12 @@ try {
             $results.Add(@{ ok = $true; code = 0; profile = $profileName; message = "Profile '$profileName' saved to $path" })
         }
         'tenant' {
-            $inputs = if ($Name) { @($Name) } elseif ($TenantId) { @($TenantId) } elseif ($Account) { @($Account) } else { @(Read-PimValue 'E-mail, domain or tenant GUID') }
-            $rows = @(foreach ($value in $inputs) { Resolve-PimTenant $value })
+            $inputs = @(if ($Name) { $Name } elseif ($TenantId) { $TenantId } elseif ($Account) { $Account } else { Read-PimValue 'E-mail, domain or tenant GUID' })
+            $rows = @(for ($i = 0; $i -lt $inputs.Count; $i++) {
+                    Write-PimPhaseProgress -Status "Resolving tenant ($($i + 1)/$($inputs.Count))" -RangeStart 0 -RangeEnd 100 -Done $i -Total $inputs.Count -CurrentOperation $inputs[$i]
+                    Resolve-PimTenant $inputs[$i]
+                })
+            Write-PimPhaseProgress -Status 'Done' -RangeStart 0 -RangeEnd 100 -Done 1 -Total 1
             $results.Add(@{ ok = $true; code = 0; tenants = $rows; message = 'Tenant lookup (public metadata, no sign-in).' })
         }
         'setup' {
@@ -448,12 +503,14 @@ try {
         }
         default {
             if ($script:AutoRenewOn -and $Command -notin 'activate', 'renew', 'daily') { throw '-AutoRenew works with activate, renew and daily.' }
-            $profileNames = if ($All) {
+            $profileNames = @(if ($All) {
                 if ($Command -notin 'status', 'renew', 'daily', 'requests') { throw '-All only works with status, renew, daily and requests.' }
                 Get-PimProfileNames
             }
-            else { @((Get-PimConfig -Profile $Profile).name) }
-            foreach ($p in $profileNames) {
+            else { (Get-PimConfig -Profile $Profile).name })
+            for ($idx = 0; $idx -lt $profileNames.Count; $idx++) {
+                $p = $profileNames[$idx]
+                Set-PimProgressProfile -ProfileName $p -Index $idx -Count $profileNames.Count
                 try { $results.Add((Invoke-ProfileCommand -ProfileName $p)) }
                 catch {
                     if (-not $All) { throw }
@@ -465,6 +522,9 @@ try {
 }
 catch {
     $results.Add((New-ErrorResult $_ $Profile))
+}
+finally {
+    Complete-PimProgress
 }
 
 # Statusline: plain text on stdout only.
@@ -480,11 +540,14 @@ if ($script:AutoRenewOn -and $script:AutoRenewContexts.Count -gt 0) {
     $cycleCodes = [System.Collections.Generic.List[int]]::new()
     $cycleCodes.Add([int] (($results | ForEach-Object { $_.code } | Measure-Object -Maximum).Maximum))
     $results.Clear()
-    $summary = Invoke-PimAutoRenew -Contexts $script:AutoRenewContexts.ToArray() -Renewals $Renewals -OnCycle {
-        param($record)
-        $cycleCodes.Add([int] $record.code)
-        Write-PimOutput -Results @($record) -Compress
+    $summary = try {
+        Invoke-PimAutoRenew -Contexts $script:AutoRenewContexts.ToArray() -Renewals $Renewals -OnCycle {
+            param($record)
+            $cycleCodes.Add([int] $record.code)
+            Write-PimOutput -Results @($record) -Compress
+        }
     }
+    finally { Complete-PimProgress }
     $stopped = @($summary | Where-Object { $_.Stopped -and $_.Stopped -ne 'NothingActive' })
     $text = (@($summary | ForEach-Object { "$($_.Profile): $($_.Renewals) renewal(s)$(if ($_.Stopped) { " - stopped: $($_.Stopped)" })" }) -join '; ')
     $worstCycle = [int] (($cycleCodes | Measure-Object -Maximum).Maximum)

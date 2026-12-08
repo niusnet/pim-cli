@@ -573,3 +573,241 @@ Describe 'Auto-renew' {
         finally { Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue }
     }
 }
+
+Describe 'Progress reporting' {
+    BeforeEach {
+        $script:savedNoProgress = $env:PIM_CLI_NO_PROGRESS
+        Remove-Item Env:PIM_CLI_NO_PROGRESS -ErrorAction SilentlyContinue
+        Set-PimProgressOptions -Enabled $false
+    }
+    AfterEach {
+        Set-PimProgressOptions -Enabled $false
+        if ($null -ne $script:savedNoProgress) { $env:PIM_CLI_NO_PROGRESS = $script:savedNoProgress }
+        else { Remove-Item Env:PIM_CLI_NO_PROGRESS -ErrorAction SilentlyContinue }
+    }
+
+    It 'interpolates range progress for a single profile, slices multi-profile runs, clamps and handles zero total' {
+        Get-PimProgressPercent -RangeStart 20 -RangeEnd 80 -Done 0 -Total 4 | Should -Be 20
+        Get-PimProgressPercent -RangeStart 20 -RangeEnd 80 -Done 2 -Total 4 | Should -Be 50
+        Get-PimProgressPercent -RangeStart 20 -RangeEnd 80 -Done 4 -Total 4 | Should -Be 80
+
+        # Two profiles: profile 0 occupies 0..50, profile 1 occupies 50..100.
+        Get-PimProgressPercent -RangeStart 0 -RangeEnd 100 -Done 0 -Total 2 -ProfileIndex 0 -ProfileCount 2 | Should -Be 0
+        Get-PimProgressPercent -RangeStart 0 -RangeEnd 100 -Done 1 -Total 2 -ProfileIndex 0 -ProfileCount 2 | Should -Be 25
+        Get-PimProgressPercent -RangeStart 0 -RangeEnd 100 -Done 2 -Total 2 -ProfileIndex 0 -ProfileCount 2 | Should -Be 50
+        Get-PimProgressPercent -RangeStart 0 -RangeEnd 100 -Done 0 -Total 2 -ProfileIndex 1 -ProfileCount 2 | Should -Be 50
+        Get-PimProgressPercent -RangeStart 0 -RangeEnd 100 -Done 1 -Total 2 -ProfileIndex 1 -ProfileCount 2 | Should -Be 75
+        Get-PimProgressPercent -RangeStart 0 -RangeEnd 100 -Done 2 -Total 2 -ProfileIndex 1 -ProfileCount 2 | Should -Be 100
+
+        # Clamping and zero total.
+        Get-PimProgressPercent -RangeStart 10 -RangeEnd 90 -Done -5 -Total 4 | Should -Be 10
+        Get-PimProgressPercent -RangeStart 10 -RangeEnd 90 -Done 99 -Total 4 | Should -Be 90
+        Get-PimProgressPercent -RangeStart -50 -RangeEnd 150 -Done 1 -Total 1 | Should -Be 100
+        Get-PimProgressPercent -RangeStart 0 -RangeEnd 100 -Done 1 -Total 1 -ProfileIndex 5 -ProfileCount 2 | Should -Be 100
+        Get-PimProgressPercent -RangeStart 15 -RangeEnd 65 -Done 0 -Total 0 | Should -Be 65
+        Get-PimProgressPercent -RangeStart 0 -RangeEnd 80 -Done 0 -Total 0 -ProfileIndex 1 -ProfileCount 2 | Should -Be 90
+    }
+
+    It 'calls Write-Progress when enabled and respects Complete-PimProgress' {
+        Mock -ModuleName PimCli Write-Progress { }
+        Set-PimProgressOptions -Enabled $true -Activity 'pim status'
+        Set-PimProgressProfile -ProfileName 'contoso' -Index 1 -Count 2
+        Write-PimProgress -Status 'Reading Azure roles (1/4)' -Percent 62 -CurrentOperation 'Sub 1'
+        Should -Invoke -ModuleName PimCli Write-Progress -Times 1 -Exactly -ParameterFilter {
+            $Id -eq 1 -and $Activity -eq 'pim status [2/2 contoso]' -and $Status -eq 'Reading Azure roles (1/4)' -and $PercentComplete -eq 62 -and $CurrentOperation -eq 'Sub 1'
+        }
+
+        Complete-PimProgress
+        Should -Invoke -ModuleName PimCli Write-Progress -Times 1 -Exactly -ParameterFilter {
+            $Id -eq 1 -and $Activity -eq 'pim status' -and $Completed
+        }
+    }
+
+    It 'does not call Write-Progress when disabled or when PIM_CLI_NO_PROGRESS is 1' {
+        Mock -ModuleName PimCli Write-Progress { }
+        Set-PimProgressOptions -Enabled $false -Activity 'pim status'
+        Write-PimProgress -Status 'Connecting' -Percent 10
+        Complete-PimProgress
+        Should -Invoke -ModuleName PimCli Write-Progress -Times 0 -Exactly
+
+        $env:PIM_CLI_NO_PROGRESS = '1'
+        Set-PimProgressOptions -Enabled $true -Activity 'pim status'
+        Write-PimProgress -Status 'Connecting' -Percent 10
+        Complete-PimProgress
+        Should -Invoke -ModuleName PimCli Write-Progress -Times 0 -Exactly
+    }
+
+    It 'reports monotonic completion counts via Send-PimHttpGetMany -OnProgress while preserving request order' {
+        $probe = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+        $probe.Start()
+        $port = ([System.Net.IPEndPoint] $probe.LocalEndpoint).Port
+        $probe.Stop()
+
+        $ready = [System.Threading.ManualResetEventSlim]::new($false)
+        $server = [powershell]::Create()
+        $null = $server.AddScript({
+                param($Port, $Ready)
+                $listener = [System.Net.HttpListener]::new()
+                $listener.Prefixes.Add("http://localhost:$Port/")
+                $listener.Start()
+                $Ready.Set()
+                try {
+                    $byPath = @{}
+                    while ($byPath.Count -lt 3) {
+                        $task = $listener.GetContextAsync()
+                        if (-not $task.Wait(8000)) { return }
+                        $ctx = $task.Result
+                        $byPath[$ctx.Request.Url.AbsolutePath] = $ctx
+                    }
+                    # Respond in reverse request order with small delays so completions arrive out of order.
+                    foreach ($path in '/third', '/second', '/first') {
+                        if ($path -ne '/third') { Start-Sleep -Milliseconds 80 }
+                        $c = $byPath[$path]
+                        $c.Response.StatusCode = 200
+                        $bytes = [Text.Encoding]::UTF8.GetBytes($path)
+                        $c.Response.OutputStream.Write($bytes, 0, $bytes.Length)
+                        $c.Response.Close()
+                    }
+                }
+                finally { $listener.Stop() }
+            }).AddArgument($port).AddArgument($ready)
+        $handle = $server.BeginInvoke()
+        $ready.Wait(5000) | Should -BeTrue
+        $events = [System.Collections.Generic.List[string]]::new()
+        try {
+            $answers = Send-PimHttpGetMany -Requests @(
+                @{ Url = "http://localhost:$port/first"; Token = 't1' }
+                @{ Url = "http://localhost:$port/second"; Token = 't2' }
+                @{ Url = "http://localhost:$port/third"; Token = 't3' }
+            ) -OnProgress {
+                param($done, $total)
+                $events.Add("$done/$total")
+            }
+        }
+        finally { $server.EndInvoke($handle); $server.Dispose(); $ready.Dispose() }
+
+        $events.ToArray() | Should -Be @('1/3', '2/3', '3/3')
+        $answers | Should -HaveCount 3
+        $answers[0].Body | Should -Be '/first'
+        $answers[1].Body | Should -Be '/second'
+        $answers[2].Body | Should -Be '/third'
+    }
+
+    It 'keeps pim status -Short and -Json subprocess outputs clean with no progress leakage' {
+        $dir = New-TempConfig
+        try {
+            Save-PimProfile -Name 'demo' -Settings @{ tenantId = 'tenant-a' } | Out-Null
+            Save-PimState -ProfileName 'demo' -Items @([pscustomobject]@{ Kind = 'Group'; Name = 'G'; Active = $true; Permanent = $false; ActiveEnd = [datetime]::UtcNow.AddMinutes(90).ToString('o') })
+
+            $short = Invoke-Pim 'status', '-Short'
+            $short.ExitCode | Should -Be 0
+            $short.Output | Should -Match '^demo: G 1h(29|30)m$'
+
+            $jsonProfiles = Invoke-Pim 'profiles', '-Json'
+            $jsonProfiles.ExitCode | Should -Be 0
+            $parsedProfiles = $jsonProfiles.Output | ConvertFrom-Json
+            $parsedProfiles.ok | Should -BeTrue
+            $parsedProfiles.profiles[0].Profile | Should -Be 'demo'
+
+            $jsonStatus = Invoke-Pim 'status', '-Short', '-Json'
+            $jsonStatus.ExitCode | Should -Be 0
+            $parsedStatus = $jsonStatus.Output | ConvertFrom-Json
+            $parsedStatus.ok | Should -BeTrue
+            $parsedStatus.short | Should -Match '^demo: G 1h(29|30)m$'
+        }
+        finally { Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+}
+
+Describe 'Local expiration time (ExpiresAt / ActiveEnd)' {
+    It 'formats same-day local timestamps as HH:mm, other days as yyyy-MM-dd HH:mm, and empty as null' {
+        $localNow = [datetimeoffset]::new([datetime]::new(2026, 12, 3, 10, 0, 0, [DateTimeKind]::Local))
+        $sameDayUtc = $localNow.AddHours(4).ToUniversalTime().ToString('o')
+        $nextDayUtc = $localNow.AddDays(1).AddHours(2).ToUniversalTime().ToString('o')
+
+        Format-PimLocalTime -DateTime $sameDayUtc -Now $localNow | Should -Be '14:00'
+        Format-PimLocalTime -DateTime $nextDayUtc -Now $localNow | Should -Be '2026-12-04 12:00'
+        Format-PimLocalTime -DateTime $null -Now $localNow | Should -BeNullOrEmpty
+        Format-PimLocalTime -DateTime '' -Now $localNow | Should -BeNullOrEmpty
+    }
+
+    It 'returns item ActiveEnd from Invoke-PimRenew when StillActive or TooRecent' {
+        Mock -ModuleName PimCli Invoke-PimGraph { throw 'should not be called' }
+
+        $stillEnd = [datetime]::UtcNow.AddHours(5).ToString('o')
+        $stillItem = [pscustomobject]@{
+            Kind = 'EntraRole'; Name = 'Global Reader'; Id = 'r1'; ScopeId = '/'; AccessId = $null
+            Active = $true; Permanent = $false; ActiveStart = [datetime]::UtcNow.AddHours(-1).ToString('o'); ActiveEnd = $stillEnd
+        }
+        $stillResult = Invoke-PimRenew -Item $stillItem -PrincipalId 'me' -Hours 8 -Justification 'why' -ThresholdMinutes 60
+        $stillResult.Status | Should -Be 'StillActive'
+        $stillResult.ActiveEnd | Should -Be $stillEnd
+
+        $recentEnd = [datetime]::UtcNow.AddMinutes(20).ToString('o')
+        $recentItem = [pscustomobject]@{
+            Kind = 'EntraRole'; Name = 'Global Reader'; Id = 'r1'; ScopeId = '/'; AccessId = $null
+            Active = $true; Permanent = $false; ActiveStart = [datetime]::UtcNow.AddMinutes(-1).ToString('o'); ActiveEnd = $recentEnd
+        }
+        $recentResult = Invoke-PimRenew -Item $recentItem -PrincipalId 'me' -Hours 8 -Justification 'why' -ThresholdMinutes 60
+        $recentResult.Status | Should -Be 'TooRecent'
+        $recentResult.ActiveEnd | Should -Be $recentEnd
+    }
+
+    It 'populates ActiveEnd from Invoke-PimActivate response endDateTime for Graph and ARM' {
+        $graphItem = [pscustomobject]@{
+            Kind = 'EntraRole'; Name = 'Global Reader'; Id = 'r1'; ScopeId = '/'; AccessId = $null
+            Active = $false; Permanent = $false; ActiveStart = $null; ActiveEnd = $null
+        }
+        Mock -ModuleName PimCli Invoke-PimGraph {
+            [pscustomobject]@{
+                status       = 'Provisioned'
+                scheduleInfo = [pscustomobject]@{ expiration = [pscustomobject]@{ endDateTime = '2026-12-03T20:00:00Z' } }
+            }
+        }
+        $graphResult = Invoke-PimActivate -Item $graphItem -PrincipalId 'me' -Hours 8 -Justification 'why'
+        $graphResult.Status | Should -Be 'Provisioned'
+        $graphResult.ActiveEnd | Should -Be '2026-12-03T20:00:00Z'
+
+        $armItem = [pscustomobject]@{
+            Kind = 'AzureRole'; Name = 'Contributor @ Prod'; Id = 'rd'; ScopeId = '/subscriptions/s1'
+            EligibilityScheduleId = 'e1'; AccessId = $null; Active = $false; Permanent = $false; ActiveStart = $null; ActiveEnd = $null
+        }
+        Mock -ModuleName PimCli Invoke-PimArm {
+            [pscustomobject]@{
+                properties = [pscustomobject]@{
+                    status       = 'Provisioned'
+                    scheduleInfo = [pscustomobject]@{ expiration = [pscustomobject]@{ endDateTime = '2026-12-03T22:30:00Z' } }
+                }
+            }
+        }
+        $armResult = Invoke-PimActivate -Item $armItem -PrincipalId 'oid' -Hours 4 -Justification 'why' -TenantId 't'
+        $armResult.Status | Should -Be 'Provisioned'
+        $armResult.ActiveEnd | Should -Be '2026-12-03T22:30:00Z'
+    }
+
+    It 'falls back to calculated UTC end time when response omits endDateTime and leaves ActiveEnd empty on PendingApproval or Failed' {
+        $item = [pscustomobject]@{
+            Kind = 'EntraRole'; Name = 'Global Reader'; Id = 'r1'; ScopeId = '/'; AccessId = $null
+            Active = $false; Permanent = $false; ActiveStart = $null; ActiveEnd = $null
+        }
+
+        Mock -ModuleName PimCli Invoke-PimGraph { [pscustomobject]@{ status = 'Provisioned' } }
+        $before = [datetime]::UtcNow.AddHours(4).AddSeconds(-5)
+        $fallback = Invoke-PimActivate -Item $item -PrincipalId 'me' -Hours 4 -Justification 'why'
+        $after = [datetime]::UtcNow.AddHours(4).AddSeconds(5)
+        $fallback.ActiveEnd | Should -Not -BeNullOrEmpty
+        $parsedEnd = ([datetimeoffset] $fallback.ActiveEnd).UtcDateTime
+        $parsedEnd | Should -BeGreaterOrEqual $before
+        $parsedEnd | Should -BeLessOrEqual $after
+
+        Mock -ModuleName PimCli Invoke-PimGraph { [pscustomobject]@{ status = 'PendingApproval'; scheduleInfo = [pscustomobject]@{ expiration = [pscustomobject]@{ endDateTime = '2026-12-03T20:00:00Z' } } } }
+        $pending = Invoke-PimActivate -Item $item -PrincipalId 'me' -Hours 4 -Justification 'why'
+        $pending.Status | Should -Be 'PendingApproval'
+        $pending.ActiveEnd | Should -BeNullOrEmpty
+
+        Mock -ModuleName PimCli Invoke-PimGraph { throw '{"error":{"code":"SomeError","message":"boom"}}' }
+        $failed = Invoke-PimActivate -Item $item -PrincipalId 'me' -Hours 4 -Justification 'why'
+        $failed.Status | Should -Be 'Failed'
+        $failed.ActiveEnd | Should -BeNullOrEmpty
+    }
+}

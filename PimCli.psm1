@@ -60,6 +60,9 @@ $script:SignedInNow = $false
 # Sign-in options set by pim.ps1 (Set-PimLoginOptions) and used by interactive sign-ins.
 $script:LoginOptions = @{ InfoToStderr = $false; DeviceCode = $false; NoBrowser = $false; Notify = $false; TimeoutSeconds = 300 }
 
+# Progress bar state set by pim.ps1 (Set-PimProgressOptions / Set-PimProgressProfile).
+$script:Progress = @{ Enabled = $false; Activity = 'pim'; ProfileIndex = 0; ProfileCount = 1; ProfileName = '' }
+
 # Desktop notification kept alive while a sign-in waits (Windows).
 $script:NotifyIcon = $null
 
@@ -237,6 +240,18 @@ function Get-PimRemainingMinutes {
     return [int][math]::Floor(($end - $Now).TotalMinutes)
 }
 
+function Format-PimLocalTime {
+    <# Formats a UTC/offset timestamp in the machine's local time: HH:mm when today, else yyyy-MM-dd HH:mm. #>
+    param(
+        $DateTime,
+        [datetimeoffset] $Now = [datetimeoffset]::Now
+    )
+    if (-not $DateTime) { return $null }
+    $local = ([datetimeoffset] $DateTime).ToLocalTime()
+    if ($local.Date -eq $Now.ToLocalTime().Date) { return $local.ToString('HH:mm') }
+    return $local.ToString('yyyy-MM-dd HH:mm')
+}
+
 function Get-PimRenewAction {
     <#
         Decides what `renew` does with one item:
@@ -353,6 +368,44 @@ function Get-PimResponseStatus {
         return [string] $Response.properties.status
     }
     return ''
+}
+
+function Get-PimResponseEndTime {
+    <# Reads the expiration end time from a Graph (scheduleInfo.expiration.endDateTime) or ARM (properties.scheduleInfo.expiration.endDateTime) response. #>
+    param($Response)
+    if ($null -eq $Response) { return $null }
+    $end = Get-PimProp $Response 'scheduleInfo' 'expiration' 'endDateTime'
+    if (-not $end) { $end = Get-PimProp $Response 'properties' 'scheduleInfo' 'expiration' 'endDateTime' }
+    if (-not $end) { return $null }
+    if ($end -is [datetime] -or $end -is [datetimeoffset]) { return ([datetimeoffset] $end).UtcDateTime.ToString('o') }
+    return [string] $end
+}
+
+function Get-PimProgressPercent {
+    <# Computes an overall 0-100 progress percentage for a phase slice, scaled across multiple profiles. #>
+    param(
+        [double] $RangeStart = 0,
+        [double] $RangeEnd = 100,
+        [int] $Done = 0,
+        [int] $Total = 1,
+        [int] $ProfileIndex = 0,
+        [int] $ProfileCount = 1
+    )
+    $inner = if ($Total -gt 0) {
+        $ratio = [math]::Min(1.0, [math]::Max(0.0, $Done / [double] $Total))
+        $RangeStart + (($RangeEnd - $RangeStart) * $ratio)
+    }
+    else {
+        $RangeEnd
+    }
+    $inner = [math]::Max(0.0, [math]::Min(100.0, $inner))
+    $overall = if ($ProfileCount -gt 1) {
+        (($ProfileIndex * 100.0) + $inner) / $ProfileCount
+    }
+    else {
+        $inner
+    }
+    return [int] [math]::Max(0, [math]::Min(100, [int] [math]::Round($overall)))
 }
 
 #endregion
@@ -908,6 +961,85 @@ function Write-PimInfo {
     if ($script:LoginOptions.InfoToStderr) { [Console]::Error.WriteLine($Text) } else { Write-Host $Text }
 }
 
+function Set-PimProgressOptions {
+    <# Enables or disables the live console progress bar for this run (set once by pim.ps1). #>
+    param(
+        [bool] $Enabled,
+        [string] $Activity = 'pim'
+    )
+    $script:Progress.Enabled = ($Enabled -and $env:PIM_CLI_NO_PROGRESS -ne '1')
+    $script:Progress.Activity = $Activity
+    $script:Progress.ProfileIndex = 0
+    $script:Progress.ProfileCount = 1
+    $script:Progress.ProfileName = ''
+}
+
+function Set-PimProgressProfile {
+    <# Updates the active profile slice shown in the progress bar title and percentage calculation. #>
+    param(
+        [string] $ProfileName,
+        [int] $Index = 0,
+        [int] $Count = 1
+    )
+    $script:Progress.ProfileName = $ProfileName
+    $script:Progress.ProfileIndex = $Index
+    $script:Progress.ProfileCount = if ($Count -lt 1) { 1 } else { $Count }
+}
+
+function Write-PimProgress {
+    <# Updates the live progress bar when interactive progress reporting is enabled. #>
+    param(
+        [Parameter(Mandatory)] [string] $Status,
+        [int] $Percent = -1,
+        [string] $CurrentOperation
+    )
+    if (-not $script:Progress.Enabled) { return }
+    $activity = if ($script:Progress.ProfileName -and $script:Progress.ProfileCount -gt 1) {
+        "$($script:Progress.Activity) [$($script:Progress.ProfileIndex + 1)/$($script:Progress.ProfileCount) $($script:Progress.ProfileName)]"
+    }
+    elseif ($script:Progress.ProfileName) {
+        "$($script:Progress.Activity) [$($script:Progress.ProfileName)]"
+    }
+    else {
+        $script:Progress.Activity
+    }
+    $params = @{
+        Id       = 1
+        Activity = $activity
+        Status   = $Status
+    }
+    if ($Percent -ge 0) {
+        $params.PercentComplete = [int] [math]::Max(0, [math]::Min(100, $Percent))
+    }
+    if ($CurrentOperation) {
+        $params.CurrentOperation = $CurrentOperation
+    }
+    Write-Progress @params
+}
+
+function Complete-PimProgress {
+    <# Clears the live progress bar when enabled. #>
+    if (-not $script:Progress.Enabled) { return }
+    Write-Progress -Id 1 -Activity $script:Progress.Activity -Completed
+}
+
+function Write-PimPhaseProgress {
+    <# Computes overall progress for a phase range and updates the live progress bar. #>
+    param(
+        [Parameter(Mandatory)] [string] $Status,
+        [double] $RangeStart = 0,
+        [double] $RangeEnd = 100,
+        [int] $Done = 0,
+        [int] $Total = 1,
+        [string] $CurrentOperation
+    )
+    $percent = Get-PimProgressPercent -RangeStart $RangeStart -RangeEnd $RangeEnd -Done $Done -Total $Total `
+        -ProfileIndex $script:Progress.ProfileIndex -ProfileCount $script:Progress.ProfileCount
+    $params = @{ Status = $Status; Percent = $percent }
+    if ($CurrentOperation) { $params.CurrentOperation = $CurrentOperation }
+    Write-PimProgress @params
+}
+
 function Set-PimLoginOptions {
     <# Options for interactive sign-ins started later by Connect-Pim (set once by pim.ps1). #>
     param([switch] $DeviceCode, [switch] $NoBrowser, [switch] $Notify, [int] $TimeoutSeconds = 0, [switch] $InfoToStderr)
@@ -933,6 +1065,7 @@ function Get-PimLoginMethod {
 function Start-PimLogin {
     <# Interactive sign-in with the profile's method. #>
     param([Parameter(Mandatory)] [System.Collections.IDictionary] $Config)
+    Complete-PimProgress
     if ((Get-PimLoginMethod -Config $Config) -eq 'browser') { Start-PimBrowserLogin -Config $Config }
     else { Start-PimDeviceLogin -Config $Config }
 }
@@ -1090,28 +1223,66 @@ function Send-PimHttpGetMany {
     <#
         Sends every GET at once over one shared HttpClient and waits for all of them.
         Requests: @{ Url; Token }. Returns @{ Status; Body } per request, in the same order; Status 0 means no response.
+        When OnProgress is given, invokes it with ($done, $total) as each response arrives.
     #>
-    param([Parameter(Mandatory)] [AllowEmptyCollection()] [object[]] $Requests)
+    param(
+        [Parameter(Mandatory)] [AllowEmptyCollection()] [object[]] $Requests,
+        [scriptblock] $OnProgress
+    )
+    $total = @($Requests).Count
+    if ($total -eq 0) { return , @() }
     if (-not $script:HttpClient) {
         $script:HttpClient = [System.Net.Http.HttpClient]::new()
         $script:HttpClient.Timeout = [timespan]::FromSeconds(60)
     }
-    $tasks = foreach ($r in $Requests) {
+    $results = [object[]]::new($total)
+    $indexByTask = [System.Collections.Generic.Dictionary[object, int]]::new()
+    $pending = [System.Collections.Generic.List[System.Threading.Tasks.Task]]::new()
+    for ($i = 0; $i -lt $total; $i++) {
+        $r = $Requests[$i]
         $message = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::Get, [string] $r.Url)
         $message.Headers.Authorization = [System.Net.Http.Headers.AuthenticationHeaderValue]::new('Bearer', [string] $r.Token)
-        $script:HttpClient.SendAsync($message)
+        $task = $script:HttpClient.SendAsync($message)
+        $indexByTask[$task] = $i
+        $pending.Add($task)
     }
-    $results = foreach ($task in @($tasks)) {
-        try {
-            $response = $task.GetAwaiter().GetResult()
-            [pscustomobject]@{ Status = [int] $response.StatusCode; Body = $response.Content.ReadAsStringAsync().GetAwaiter().GetResult() }
-            $response.Dispose()
-        }
-        catch {
-            [pscustomobject]@{ Status = 0; Body = $_.Exception.Message }
+    if ($OnProgress) {
+        $done = 0
+        while ($pending.Count -gt 0) {
+            $completed = [System.Threading.Tasks.Task]::WhenAny([System.Threading.Tasks.Task[]] $pending.ToArray()).GetAwaiter().GetResult()
+            $null = $pending.Remove($completed)
+            $idx = $indexByTask[$completed]
+            $response = $null
+            try {
+                $response = $completed.GetAwaiter().GetResult()
+                $results[$idx] = [pscustomobject]@{ Status = [int] $response.StatusCode; Body = $response.Content.ReadAsStringAsync().GetAwaiter().GetResult() }
+            }
+            catch {
+                $results[$idx] = [pscustomobject]@{ Status = 0; Body = $_.Exception.Message }
+            }
+            finally {
+                if ($response) { $response.Dispose() }
+            }
+            $done++
+            & $OnProgress $done $total
         }
     }
-    return , @($results)
+    else {
+        for ($i = 0; $i -lt $total; $i++) {
+            $response = $null
+            try {
+                $response = $pending[$i].GetAwaiter().GetResult()
+                $results[$i] = [pscustomobject]@{ Status = [int] $response.StatusCode; Body = $response.Content.ReadAsStringAsync().GetAwaiter().GetResult() }
+            }
+            catch {
+                $results[$i] = [pscustomobject]@{ Status = 0; Body = $_.Exception.Message }
+            }
+            finally {
+                if ($response) { $response.Dispose() }
+            }
+        }
+    }
+    return , $results
 }
 
 function Invoke-PimGetMany {
@@ -1121,7 +1292,10 @@ function Invoke-PimGetMany {
         ConvertFrom-PimGraphError reads it like an Invoke-RestMethod failure. Throttled (429) or server (5xx) answers
         are retried once through Invoke-PimGraph / Invoke-PimArm. Token problems throw before anything is sent.
     #>
-    param([Parameter(Mandatory)] [AllowEmptyCollection()] [object[]] $Requests)
+    param(
+        [Parameter(Mandatory)] [AllowEmptyCollection()] [object[]] $Requests,
+        [scriptblock] $OnProgress
+    )
     $wire = foreach ($r in $Requests) {
         if ($r.Api -eq 'arm') {
             @{ Url = if ($r.Uri -like 'https://*') { $r.Uri } else { "$script:ArmBase$($r.Uri)" }; Token = Get-PimArmToken -TenantId $r.TenantId }
@@ -1133,7 +1307,12 @@ function Invoke-PimGetMany {
             @{ Url = if ($r.Uri -like 'https://*') { $r.Uri } else { "$script:GraphBase$($r.Uri)" }; Token = Get-PimGraphToken -Config $script:GraphProfile }
         }
     }
-    $answers = if (@($wire).Count) { Send-PimHttpGetMany -Requests @($wire) } else { @() }
+    $answers = if (@($wire).Count) {
+        $sendParams = @{ Requests = @($wire) }
+        if ($OnProgress) { $sendParams.OnProgress = $OnProgress }
+        Send-PimHttpGetMany @sendParams
+    }
+    else { @() }
 
     $results = for ($i = 0; $i -lt @($Requests).Count; $i++) {
         $r = @($Requests)[$i]
@@ -1200,6 +1379,7 @@ function Connect-PimGraph {
 function Connect-PimAzure {
     <# Interactive Azure CLI device-code sign-in for the profile tenant. Other tenants stay signed in. #>
     param([Parameter(Mandatory)] [System.Collections.IDictionary] $Config)
+    Complete-PimProgress
     & az login --tenant $Config.tenantId --use-device-code --allow-no-subscriptions --output none 2>&1 | ForEach-Object { Write-PimInfo $_ }
     if ($LASTEXITCODE -ne 0) {
         throw [PimException]::new("Azure CLI sign-in failed for tenant $($Config.tenantId).", $script:ExitCode.LoginRequired, 'LoginRequired')
@@ -1280,12 +1460,21 @@ function Get-PimProp {
 }
 
 function Get-PimEntraItems {
-    param([Parameter(Mandatory)] [string] $PrincipalId)
+    param(
+        [Parameter(Mandatory)] [string] $PrincipalId,
+        [double] $ProgressStart = 0,
+        [double] $ProgressEnd = 100
+    )
+    Write-PimPhaseProgress -Status 'Reading Entra directory roles' -RangeStart $ProgressStart -RangeEnd $ProgressEnd -Done 0 -Total 2
     $filter = [uri]::EscapeDataString("principalId eq '$PrincipalId'")
+    $onProgress = {
+        param($done, $total)
+        Write-PimPhaseProgress -Status 'Reading Entra directory roles' -RangeStart $ProgressStart -RangeEnd $ProgressEnd -Done $done -Total $total
+    }
     $values = Get-PimManyValues (Invoke-PimGetMany -Requests @(
             @{ Api = 'graph'; Uri = "/roleManagement/directory/roleEligibilityScheduleInstances?`$filter=$filter&`$expand=roleDefinition" }
             @{ Api = 'graph'; Uri = "/roleManagement/directory/roleAssignmentScheduleInstances?`$filter=$filter&`$expand=roleDefinition" }
-        ))
+        ) -OnProgress $onProgress)
     $eligible = $values[0]
     $assigned = $values[1]
     foreach ($e in $eligible) {
@@ -1307,12 +1496,21 @@ function Get-PimEntraItems {
 }
 
 function Get-PimGroupItems {
-    param([Parameter(Mandatory)] [string] $PrincipalId)
+    param(
+        [Parameter(Mandatory)] [string] $PrincipalId,
+        [double] $ProgressStart = 0,
+        [double] $ProgressEnd = 100
+    )
+    Write-PimPhaseProgress -Status 'Reading PIM groups' -RangeStart $ProgressStart -RangeEnd $ProgressEnd -Done 0 -Total 2
     $filter = [uri]::EscapeDataString("principalId eq '$PrincipalId'")
+    $onProgress = {
+        param($done, $total)
+        Write-PimPhaseProgress -Status 'Reading PIM groups' -RangeStart $ProgressStart -RangeEnd $ProgressEnd -Done $done -Total $total
+    }
     $values = Get-PimManyValues (Invoke-PimGetMany -Requests @(
             @{ Api = 'graph'; Uri = "/identityGovernance/privilegedAccess/group/eligibilityScheduleInstances?`$filter=$filter&`$expand=group" }
             @{ Api = 'graph'; Uri = "/identityGovernance/privilegedAccess/group/assignmentScheduleInstances?`$filter=$filter" }
-        ))
+        ) -OnProgress $onProgress)
     $eligible = $values[0]
     $assigned = $values[1]
     foreach ($e in $eligible) {
@@ -1349,16 +1547,27 @@ function Get-PimAzureScopes {
 
 function Get-PimAzureItems {
     <# Azure resource role eligibilities across the tenant root (management groups) and every subscription. #>
-    param([Parameter(Mandatory)] [string] $TenantId)
+    param(
+        [Parameter(Mandatory)] [string] $TenantId,
+        [double] $ProgressStart = 0,
+        [double] $ProgressEnd = 100
+    )
+    $scopesEnd = $ProgressStart + (($ProgressEnd - $ProgressStart) * 0.15)
+    Write-PimPhaseProgress -Status 'Listing Azure subscriptions' -RangeStart $ProgressStart -RangeEnd $scopesEnd -Done 0 -Total 1
     $api = "api-version=$script:ArmApiVersion&`$filter=asTarget()"
     $scopes = Get-PimAzureScopes -TenantId $TenantId
 
     # Two reads per scope, all sent at once: with several subscriptions this is the slowest part of status.
-    $calls = foreach ($scope in $scopes) {
+    $calls = @(foreach ($scope in $scopes) {
         @{ Api = 'arm'; TenantId = $TenantId; Uri = "$scope/providers/Microsoft.Authorization/roleEligibilityScheduleInstances?$api" }
         @{ Api = 'arm'; TenantId = $TenantId; Uri = "$scope/providers/Microsoft.Authorization/roleAssignmentScheduleInstances?$api" }
+    })
+    Write-PimPhaseProgress -Status "Reading Azure roles (0/$($calls.Count))" -RangeStart $scopesEnd -RangeEnd $ProgressEnd -Done 0 -Total $calls.Count
+    $onProgress = {
+        param($done, $total)
+        Write-PimPhaseProgress -Status "Reading Azure roles ($done/$total)" -RangeStart $scopesEnd -RangeEnd $ProgressEnd -Done $done -Total $total
     }
-    $values = Get-PimManyValues (Invoke-PimGetMany -Requests @($calls))
+    $values = Get-PimManyValues (Invoke-PimGetMany -Requests $calls -OnProgress $onProgress)
     $eligible = @{}
     $assigned = [System.Collections.Generic.List[object]]::new()
     for ($i = 0; $i -lt $values.Count; $i += 2) {
@@ -1397,22 +1606,35 @@ function Get-PimItems {
     <# Every eligibility of the profile's enabled sources, with its current activation state. Failing sources become warnings. #>
     param(
         [Parameter(Mandatory)] [System.Collections.IDictionary] $Config,
-        [string] $PrincipalId
+        [string] $PrincipalId,
+        [double] $ProgressStart = 0,
+        [double] $ProgressEnd = 100
     )
     $items = [System.Collections.Generic.List[object]]::new()
     $warnings = [System.Collections.Generic.List[string]]::new()
     $sources = @($Config['sources'])
+    $weights = @{ entra = 1; groups = 1; azure = 3 }
+    $activeSources = @('entra', 'groups', 'azure' | Where-Object { $_ -in $sources })
+    $totalWeight = 0
+    foreach ($s in $activeSources) { $totalWeight += $weights[$s] }
+    $cursor = $ProgressStart
+    $span = $ProgressEnd - $ProgressStart
 
     if ('entra' -in $sources) {
-        try { foreach ($i in @(Get-PimEntraItems -PrincipalId $PrincipalId)) { $items.Add($i) } }
+        $next = $cursor + ($span * ($weights['entra'] / [double] $totalWeight))
+        try { foreach ($i in @(Get-PimEntraItems -PrincipalId $PrincipalId -ProgressStart $cursor -ProgressEnd $next)) { $items.Add($i) } }
         catch { $warnings.Add("Directory roles unavailable: $(ConvertFrom-PimGraphError $_)") }
+        $cursor = $next
     }
     if ('groups' -in $sources) {
-        try { foreach ($i in @(Get-PimGroupItems -PrincipalId $PrincipalId)) { $items.Add($i) } }
+        $next = $cursor + ($span * ($weights['groups'] / [double] $totalWeight))
+        try { foreach ($i in @(Get-PimGroupItems -PrincipalId $PrincipalId -ProgressStart $cursor -ProgressEnd $next)) { $items.Add($i) } }
         catch { $warnings.Add("PIM groups unavailable: $(ConvertFrom-PimGraphError $_)") }
+        $cursor = $next
     }
     if ('azure' -in $sources) {
-        try { foreach ($i in @(Get-PimAzureItems -TenantId $Config.tenantId)) { $items.Add($i) } }
+        $next = $ProgressEnd
+        try { foreach ($i in @(Get-PimAzureItems -TenantId $Config.tenantId -ProgressStart $cursor -ProgressEnd $next)) { $items.Add($i) } }
         catch {
             if ($_.Exception -is [PimException]) { throw }
             $warnings.Add("Azure roles unavailable: $(ConvertFrom-PimGraphError $_)")
@@ -1434,8 +1656,9 @@ function Send-PimRequest {
 }
 
 function New-PimResult {
-    param([string] $Name, [string] $Action, [string] $Status, $Hours, [string] $Code, [int] $ExitCode)
-    [pscustomobject]@{ Name = $Name; Action = $Action; Status = $Status; Hours = $Hours; Code = $Code; ExitCode = $ExitCode }
+    param([string] $Name, [string] $Action, [string] $Status, $Hours, [string] $Code, [int] $ExitCode, $ActiveEnd = $null)
+    $endText = if ($ActiveEnd -is [datetime] -or $ActiveEnd -is [datetimeoffset]) { ([datetimeoffset] $ActiveEnd).UtcDateTime.ToString('o') } elseif ($ActiveEnd) { [string] $ActiveEnd } else { $null }
+    [pscustomobject]@{ Name = $Name; Action = $Action; Status = $Status; Hours = $Hours; Code = $Code; ExitCode = $ExitCode; ActiveEnd = $endText }
 }
 
 function Invoke-PimActivate {
@@ -1451,16 +1674,22 @@ function Invoke-PimActivate {
     foreach ($h in (Get-PimDurationCandidates -Hours $Hours)) {
         $request = New-PimScheduleRequest -Item $Item -Action selfActivate -PrincipalId $PrincipalId -Justification $Justification -Hours $h
         try {
-            $status = Get-PimResponseStatus (Send-PimRequest -Request $request -TenantId $TenantId)
+            $response = Send-PimRequest -Request $request -TenantId $TenantId
+            $status = Get-PimResponseStatus $response
             $exit = if ($status -ieq 'PendingApproval') { $script:ExitCode.PendingApproval } else { $script:ExitCode.Ok }
-            return New-PimResult $Item.Name 'activate' $status $h $null $exit
+            $activeEnd = $null
+            if ($status -ine 'PendingApproval') {
+                $activeEnd = Get-PimResponseEndTime $response
+                if (-not $activeEnd) { $activeEnd = [datetime]::UtcNow.AddHours([double] $h).ToString('o') }
+            }
+            return New-PimResult $Item.Name 'activate' $status $h $null $exit $activeEnd
         }
         catch {
             if ($_.Exception -is [PimException]) { throw }
             $lastCode = ConvertFrom-PimGraphError $_
             if (Test-PimDurationRejected -Code $lastCode -Text (Get-PimErrorText $_)) { continue }
             if ($lastCode -eq 'RoleAssignmentExists') {
-                return New-PimResult $Item.Name 'activate' 'AlreadyActive' $null $lastCode $script:ExitCode.Ok
+                return New-PimResult $Item.Name 'activate' 'AlreadyActive' $null $lastCode $script:ExitCode.Ok (Get-PimProp $Item 'ActiveEnd')
             }
             return New-PimResult $Item.Name 'activate' 'Failed' $h $lastCode (Get-PimErrorExitCode $lastCode)
         }
@@ -1505,7 +1734,7 @@ function Invoke-PimRenew {
         }
         default {
             $status = if ($decision -eq 'wait') { 'TooRecent' } else { 'StillActive' }
-            return New-PimResult $Item.Name 'renew' $status $null $null $script:ExitCode.Ok
+            return New-PimResult $Item.Name 'renew' $status $null $null $script:ExitCode.Ok (Get-PimProp $Item 'ActiveEnd')
         }
     }
 }
@@ -1518,14 +1747,24 @@ function Get-PimPendingRequests {
     <# Activation requests of the signed-in user that wait for an approver, across the profile's sources. #>
     param(
         [Parameter(Mandatory)] [System.Collections.IDictionary] $Config,
-        [AllowEmptyCollection()] [object[]] $Items = @()
+        [AllowEmptyCollection()] [object[]] $Items = @(),
+        [double] $ProgressStart = 0,
+        [double] $ProgressEnd = 100
     )
     $requests = [System.Collections.Generic.List[object]]::new()
     $warnings = [System.Collections.Generic.List[string]]::new()
     $sources = @($Config['sources'])
     $pendingFilter = [uri]::EscapeDataString("status eq 'PendingApproval'")
+    $weights = @{ entra = 1; groups = 1; azure = 3 }
+    $activeSources = @('entra', 'groups', 'azure' | Where-Object { $_ -in $sources })
+    $totalWeight = 0
+    foreach ($s in $activeSources) { $totalWeight += $weights[$s] }
+    $cursor = $ProgressStart
+    $span = $ProgressEnd - $ProgressStart
 
     if ('entra' -in $sources) {
+        $next = $cursor + ($span * ($weights['entra'] / [double] $totalWeight))
+        Write-PimPhaseProgress -Status 'Reading pending requests' -RangeStart $cursor -RangeEnd $next -Done 0 -Total 1 -CurrentOperation 'Entra directory roles'
         try {
             foreach ($r in (Get-PimValue (Invoke-PimGraph GET "/roleManagement/directory/roleAssignmentScheduleRequests/filterByCurrentUser(on='principal')?`$filter=$pendingFilter"))) {
                 $item = @($Items | Where-Object { $_.Kind -eq 'EntraRole' -and $_.Id -eq $r.roleDefinitionId }) | Select-Object -First 1
@@ -1538,8 +1777,11 @@ function Get-PimPendingRequests {
             }
         }
         catch { $warnings.Add("Directory role requests unavailable: $(ConvertFrom-PimGraphError $_)") }
+        $cursor = $next
     }
     if ('groups' -in $sources) {
+        $next = $cursor + ($span * ($weights['groups'] / [double] $totalWeight))
+        Write-PimPhaseProgress -Status 'Reading pending requests' -RangeStart $cursor -RangeEnd $next -Done 0 -Total 1 -CurrentOperation 'PIM groups'
         try {
             foreach ($r in (Get-PimValue (Invoke-PimGraph GET "/identityGovernance/privilegedAccess/group/assignmentScheduleRequests/filterByCurrentUser(on='principal')?`$filter=$pendingFilter"))) {
                 $item = @($Items | Where-Object { $_.Kind -eq 'Group' -and $_.Id -eq $r.groupId -and $_.AccessId -eq $r.accessId }) | Select-Object -First 1
@@ -1552,14 +1794,22 @@ function Get-PimPendingRequests {
             }
         }
         catch { $warnings.Add("PIM group requests unavailable: $(ConvertFrom-PimGraphError $_)") }
+        $cursor = $next
     }
     if ('azure' -in $sources) {
+        $scopesEnd = $cursor + (($ProgressEnd - $cursor) * 0.15)
+        Write-PimPhaseProgress -Status 'Reading pending requests' -RangeStart $cursor -RangeEnd $scopesEnd -Done 0 -Total 1 -CurrentOperation 'Listing Azure subscriptions'
         try {
             $seen = @{}
-            $calls = foreach ($scope in (Get-PimAzureScopes -TenantId $Config.tenantId)) {
+            $calls = @(foreach ($scope in (Get-PimAzureScopes -TenantId $Config.tenantId)) {
                 @{ Api = 'arm'; TenantId = $Config.tenantId; Uri = "$scope/providers/Microsoft.Authorization/roleAssignmentScheduleRequests?api-version=$script:ArmApiVersion&`$filter=asRequestor()" }
+            })
+            Write-PimPhaseProgress -Status "Reading pending requests (0/$($calls.Count))" -RangeStart $scopesEnd -RangeEnd $ProgressEnd -Done 0 -Total $calls.Count -CurrentOperation 'Azure roles'
+            $onProgress = {
+                param($done, $total)
+                Write-PimPhaseProgress -Status "Reading pending requests ($done/$total)" -RangeStart $scopesEnd -RangeEnd $ProgressEnd -Done $done -Total $total -CurrentOperation 'Azure roles'
             }
-            foreach ($result in (Invoke-PimGetMany -Requests @($calls))) {
+            foreach ($result in (Invoke-PimGetMany -Requests $calls -OnProgress $onProgress)) {
                 if ($result.Error) {
                     # Reading requests needs read access on the scope (the tenant root usually has none): skip it.
                     if ((ConvertFrom-PimGraphError $result.Error) -match 'InsufficientPermissions|AuthorizationFailed') { continue }
@@ -1585,6 +1835,7 @@ function Get-PimPendingRequests {
             $warnings.Add("Azure role requests unavailable: $(ConvertFrom-PimGraphError $_)")
         }
     }
+    Write-PimPhaseProgress -Status 'Reading pending requests' -RangeStart $ProgressStart -RangeEnd $ProgressEnd -Done 1 -Total 1
     return [pscustomobject]@{ Requests = $requests.ToArray(); Warnings = $warnings.ToArray() }
 }
 
@@ -1692,7 +1943,8 @@ function Update-PimItemsFromResults {
         elseif ($r.Action -eq 'activate' -and $r.Status -in 'Provisioned', 'Granted', 'PendingProvisioning', 'PendingScheduleCreation' -and $r.Hours) {
             $item.Active = $true
             $item.ActiveStart = $Now.ToString('o')
-            $item.ActiveEnd = $Now.AddHours([double] $r.Hours).ToString('o')
+            $hasActiveEnd = ($r.PSObject.Properties.Name -contains 'ActiveEnd') -and $r.ActiveEnd
+            $item.ActiveEnd = if ($hasActiveEnd -and -not $PSBoundParameters.ContainsKey('Now')) { $r.ActiveEnd } else { $Now.AddHours([double] $r.Hours).ToString('o') }
         }
     }
     return , $copy
@@ -1806,6 +2058,7 @@ function Invoke-PimAutoRenew {
         $waiting = @($state | Where-Object { $_.Left -gt 0 -and -not $_.Stopped -and $_.Wake })
         if (-not $waiting) { break }
         $next = ($waiting | ForEach-Object { $_.Wake } | Measure-Object -Minimum).Minimum
+        Complete-PimProgress
         if ($OnCycle) {
             & $OnCycle @{ ok = $true; code = 0; waiting = $true; nextRenewal = $next.ToString('o'); message = "Auto-renew: next renewal at $($next.ToLocalTime().ToString('HH:mm')) ($(@($waiting | ForEach-Object { "$($_.Ctx.Config.name) $($_.Left) left" }) -join ', ')). Ctrl+C stops it." }
         }
