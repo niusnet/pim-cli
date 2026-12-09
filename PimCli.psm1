@@ -408,6 +408,31 @@ function Get-PimProgressPercent {
     return [int] [math]::Max(0, [math]::Min(100, [int] [math]::Round($overall)))
 }
 
+function Test-PimInteractiveSession {
+    <# True when a human is running in an interactive terminal and interactive sign-in fallback is allowed. #>
+    param(
+        [bool] $Json = $false,
+        [bool] $Short = $false,
+        [bool] $NoWait = $false,
+        [bool] $OutputRedirected = [Console]::IsOutputRedirected,
+        [string] $NonInteractiveEnv = $env:PIM_CLI_NON_INTERACTIVE
+    )
+    return (-not $Json) -and (-not $Short) -and (-not $NoWait) -and (-not $OutputRedirected) -and ($NonInteractiveEnv -ne '1')
+}
+
+function Format-PimOAuthErrorSummary {
+    <# Summarizes an OAuth error description to its first line without trailing Entra ID trace metadata. #>
+    param(
+        [string] $ErrorCode,
+        [string] $Description
+    )
+    $firstLine = if ($Description) { ($Description -split "`r?`n")[0] } else { '' }
+    $clean = ($firstLine -replace '(?i)\s*Trace ID:.*$', '').Trim()
+    if (-not $clean) { return $ErrorCode }
+    if (-not $ErrorCode) { return $clean }
+    return "${ErrorCode}: $clean"
+}
+
 #endregion
 
 #region Sessions
@@ -419,6 +444,7 @@ function Get-PimOwnArmToken {
         Returns $null when the profile has no sign-in or Entra ID refuses the exchange (reason in $script:ArmError).
     #>
     param([Parameter(Mandatory)] [string] $TenantId)
+    $script:ArmError = $null
     $config = $script:GraphProfile
     if (-not $config -or $config.tenantId -ne $TenantId) { return $null }
     $refreshToken = Read-PimRefreshToken -Config $config
@@ -430,7 +456,8 @@ function Get-PimOwnArmToken {
         scope         = "$script:ArmScope offline_access"
     }
     if (Test-PimOAuthError $response) {
-        $script:ArmError = "$($response.error): $((("$($response.error_description)") -split "`r?`n")[0])"
+        $desc = Get-PimProp $response 'error_description'
+        $script:ArmError = Format-PimOAuthErrorSummary -ErrorCode $response.error -Description "$desc"
         return $null
     }
     if ($response.PSObject.Properties.Name -contains 'refresh_token' -and $response.refresh_token) {
@@ -451,7 +478,7 @@ function Get-PimArmToken {
     if (-not $token) {
         $reason = if ($script:ArmError) { " ($script:ArmError)" } else { '' }
         $profileArg = if ($script:GraphProfile) { " -Profile $($script:GraphProfile.name)" } else { '' }
-        $fallback = if ($script:ArmError) { " If the tenant keeps refusing it, sign in to the Azure CLI instead: az login --tenant $TenantId --allow-no-subscriptions" } else { '' }
+        $fallback = if ($script:ArmError -and $script:ArmError -notmatch 'AADSTS70043|AADSTS50076|AADSTS50079|AADSTS70008') { " If the tenant keeps refusing it, sign in to the Azure CLI instead: az login --tenant $TenantId --allow-no-subscriptions" } else { '' }
         throw [PimException]::new("Azure sign-in required for tenant $TenantId$reason. Run: pim login$profileArg (browser).$fallback", $script:ExitCode.LoginRequired, 'LoginRequired')
     }
     $script:ArmTokens[$TenantId] = $token
@@ -1349,7 +1376,7 @@ function Get-PimManyValues {
 function Connect-PimGraph {
     <#
         Non-interactive: refreshes the stored token over HTTP and throws LoginRequired/MfaRequired, so agents never hang.
-        Interactive: falls back to an interactive sign-in (used by `login`, `daily` and auto-renew). -Force always signs in again.
+        Interactive: falls back to an interactive sign-in (used by `login`, `daily`, auto-renew and interactive terminals). -Force always signs in again.
     #>
     param(
         [Parameter(Mandatory)] [System.Collections.IDictionary] $Config,
@@ -1364,11 +1391,13 @@ function Connect-PimGraph {
         }
         catch {
             if (-not $Interactive) { throw }
+            Write-PimInfo "[$($Config.name)] Session expired; opening sign-in..."
         }
     }
     $script:GraphTokens.Remove($Config.name)
     $script:ArmTokens.Remove($Config.tenantId)
     Start-PimLogin -Config $Config
+    $script:ArmError = $null
     $script:SignedInNow = $true
     $script:GraphProfile = $Config
 }
@@ -1402,11 +1431,18 @@ function Connect-Pim {
     }
     if ('azure' -in @($Config.sources)) {
         $script:ArmTokens.Remove($Config.tenantId)
-        if ($Force -and $Interactive -and -not $script:SignedInNow) { Start-PimLogin -Config $Config; $script:SignedInNow = $true }
+        if ($Force -and $Interactive -and -not $script:SignedInNow) {
+            Start-PimLogin -Config $Config
+            $script:ArmError = $null
+            $script:SignedInNow = $true
+        }
         try { Get-PimArmToken -TenantId $Config.tenantId | Out-Null; return }
         catch { if (-not $Interactive) { throw } }
         if (-not $script:SignedInNow) {
+            if (-not $Force) { Write-PimInfo "[$($Config.name)] Session expired; opening sign-in..." }
             Start-PimLogin -Config $Config
+            $script:ArmError = $null
+            $script:SignedInNow = $true
             try { Get-PimArmToken -TenantId $Config.tenantId | Out-Null; return } catch { }
         }
         # Last resort for tenants that refuse the ARM exchange: the Azure CLI sign-in.

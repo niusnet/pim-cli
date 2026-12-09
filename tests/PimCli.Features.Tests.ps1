@@ -811,3 +811,61 @@ Describe 'Local expiration time (ExpiresAt / ActiveEnd)' {
         $failed.ActiveEnd | Should -BeNullOrEmpty
     }
 }
+
+Describe 'Interactive sign-in fallback and OAuth error formatting' {
+    It 'detects an interactive terminal and disables fallback for non-interactive modes' {
+        Test-PimInteractiveSession -Json $false -Short $false -NoWait $false -OutputRedirected $false -NonInteractiveEnv '' | Should -BeTrue
+        Test-PimInteractiveSession -Json $true -Short $false -NoWait $false -OutputRedirected $false -NonInteractiveEnv '' | Should -BeFalse
+        Test-PimInteractiveSession -Json $false -Short $true -NoWait $false -OutputRedirected $false -NonInteractiveEnv '' | Should -BeFalse
+        Test-PimInteractiveSession -Json $false -Short $false -NoWait $true -OutputRedirected $false -NonInteractiveEnv '' | Should -BeFalse
+        Test-PimInteractiveSession -Json $false -Short $false -NoWait $false -OutputRedirected $true -NonInteractiveEnv '' | Should -BeFalse
+        Test-PimInteractiveSession -Json $false -Short $false -NoWait $false -OutputRedirected $false -NonInteractiveEnv '1' | Should -BeFalse
+    }
+
+    It 'strips Entra ID trace metadata from OAuth error summaries while preserving code and message' {
+        $raw = "AADSTS70043: The refresh token has expired or is invalid due to sign-in frequency checks. Trace ID: 11111111-2222-3333-4444-555555555555 Correlation ID: aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee Timestamp: 2026-12-09 01:02:03Z`r`nMore details"
+        Format-PimOAuthErrorSummary -ErrorCode 'invalid_grant' -Description $raw |
+            Should -Be 'invalid_grant: AADSTS70043: The refresh token has expired or is invalid due to sign-in frequency checks.'
+        Format-PimOAuthErrorSummary -ErrorCode 'invalid_grant' -Description '' | Should -Be 'invalid_grant'
+    }
+
+    Context 'ARM token fallback hint' {
+        BeforeEach {
+            $script:tmpDir = New-TempConfig
+            $script:cfg = @{ name = 'demo'; tenantId = 'tenant-a'; sources = @('azure') }
+            InModuleScope PimCli { $script:GraphTokens = @{}; $script:ArmTokens = @{}; $script:ArmError = $null }
+            Save-PimRefreshToken -Config $cfg -RefreshToken 'rt-1'
+            Mock -ModuleName PimCli Get-Command { $null } -ParameterFilter { $Name -eq 'az' }
+            InModuleScope PimCli -Parameters @{ c = $cfg } { param($c) $script:GraphProfile = $c }
+        }
+        AfterEach { Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue }
+
+        It 'omits the az login hint on AADSTS70043 expired session errors' {
+            Mock -ModuleName PimCli Invoke-PimTokenEndpoint {
+                [pscustomobject]@{
+                    error             = 'invalid_grant'
+                    error_description = 'AADSTS70043: The refresh token has expired. Trace ID: 1111 Correlation ID: 2222 Timestamp: 2026-12-09'
+                }
+            }
+            $err = { Get-PimArmToken -TenantId 'tenant-a' } | Should -Throw -PassThru
+            $err.Exception.ExitCode | Should -Be 2
+            $err.Exception.Message | Should -Match 'AADSTS70043'
+            $err.Exception.Message | Should -Not -Match 'Trace ID:'
+            $err.Exception.Message | Should -Not -Match 'az login'
+        }
+
+        It 'includes the az login hint on AADSTS65001 consent refused errors' {
+            Mock -ModuleName PimCli Invoke-PimTokenEndpoint {
+                [pscustomobject]@{
+                    error             = 'invalid_grant'
+                    error_description = 'AADSTS65001: The user or administrator has not consented. Trace ID: 1111 Correlation ID: 2222'
+                }
+            }
+            $err = { Get-PimArmToken -TenantId 'tenant-a' } | Should -Throw -PassThru
+            $err.Exception.ExitCode | Should -Be 2
+            $err.Exception.Message | Should -Match 'AADSTS65001'
+            $err.Exception.Message | Should -Not -Match 'Trace ID:'
+            $err.Exception.Message | Should -Match 'az login --tenant tenant-a --allow-no-subscriptions'
+        }
+    }
+}

@@ -144,6 +144,7 @@ function Invoke-ProfileCommandCore {
     $hours = if ($script:HoursGiven) { $script:Hours } else { [double] $config.defaultHours }
     $reason = if ($script:Reason) { $script:Reason } else { $config.justification }
     $threshold = if ($script:ThresholdGiven) { $script:ThresholdMinutes } else { [int] $config.renewThresholdMinutes }
+    $interactive = ($Command -eq 'daily' -or $script:InteractiveConnect)
 
     switch ($Command) {
         'login' {
@@ -188,7 +189,8 @@ function Invoke-ProfileCommandCore {
                 return @{ ok = $true; code = 0; profile = $config.name; short = (Format-PimShortStatus -ProfileName $config.name -State (Read-PimState $config.name)) }
             }
             Write-PimPhaseProgress -Status 'Connecting' -RangeStart 0 -RangeEnd 10 -Done 0 -Total 1
-            Connect-Pim -Config $config
+            Connect-Pim -Config $config -Interactive:$interactive
+            if (Get-PimProp (Read-PimState $config.name) 'loginRequired') { Set-PimStateLoginRequired -ProfileName $config.name -Value $false }
             Write-PimPhaseProgress -Status 'Identifying account' -RangeStart 10 -RangeEnd 15 -Done 0 -Total 1
             $principal = Get-PimPrincipal -Config $config
             $inv = Get-PimItems -Config $config -PrincipalId $principal.Id -ProgressStart 15 -ProgressEnd 95
@@ -202,7 +204,8 @@ function Invoke-ProfileCommandCore {
         }
         'requests' {
             Write-PimPhaseProgress -Status 'Connecting' -RangeStart 0 -RangeEnd 10 -Done 0 -Total 1
-            Connect-Pim -Config $config
+            Connect-Pim -Config $config -Interactive:$interactive
+            if (Get-PimProp (Read-PimState $config.name) 'loginRequired') { Set-PimStateLoginRequired -ProfileName $config.name -Value $false }
             Write-PimPhaseProgress -Status 'Identifying account' -RangeStart 10 -RangeEnd 15 -Done 0 -Total 1
             $principal = Get-PimPrincipal -Config $config
             $inv = Get-PimItems -Config $config -PrincipalId $principal.Id -ProgressStart 15 -ProgressEnd 65
@@ -213,7 +216,8 @@ function Invoke-ProfileCommandCore {
         'cancel' {
             if (-not $Name) { throw 'Name the request to cancel (or its id). List them with: pim requests' }
             Write-PimPhaseProgress -Status 'Connecting' -RangeStart 0 -RangeEnd 10 -Done 0 -Total 1
-            Connect-Pim -Config $config
+            Connect-Pim -Config $config -Interactive:$interactive
+            if (Get-PimProp (Read-PimState $config.name) 'loginRequired') { Set-PimStateLoginRequired -ProfileName $config.name -Value $false }
             Write-PimPhaseProgress -Status 'Identifying account' -RangeStart 10 -RangeEnd 15 -Done 0 -Total 1
             $principal = Get-PimPrincipal -Config $config
             $inv = Get-PimItems -Config $config -PrincipalId $principal.Id -ProgressStart 15 -ProgressEnd 45
@@ -230,7 +234,8 @@ function Invoke-ProfileCommandCore {
         }
         default {
             Write-PimPhaseProgress -Status 'Connecting' -RangeStart 0 -RangeEnd 10 -Done 0 -Total 1
-            Connect-Pim -Config $config -Interactive:($Command -eq 'daily')
+            Connect-Pim -Config $config -Interactive:$interactive
+            if (Get-PimProp (Read-PimState $config.name) 'loginRequired') { Set-PimStateLoginRequired -ProfileName $config.name -Value $false }
             Write-PimPhaseProgress -Status 'Identifying account' -RangeStart 10 -RangeEnd 15 -Done 0 -Total 1
             $principal = Get-PimPrincipal -Config $config
             $inv = Get-PimItems -Config $config -PrincipalId $principal.Id -ProgressStart 15 -ProgressEnd 60
@@ -433,6 +438,8 @@ $script:HoursGiven = $PSBoundParameters.ContainsKey('Hours')
 $script:ThresholdGiven = $PSBoundParameters.ContainsKey('ThresholdMinutes')
 $script:AutoRenewOn = $AutoRenew -or $PSBoundParameters.ContainsKey('Renewals')
 $script:AutoRenewContexts = [System.Collections.Generic.List[object]]::new()
+$script:InteractiveConnect = Test-PimInteractiveSession -Json:$Json -Short:$Short -NoWait:$NoWait
+$script:LastProfileName = $null
 Set-PimLoginOptions -DeviceCode:$DeviceCode -NoBrowser:$NoBrowser -Notify:$Notify -TimeoutSeconds $TimeoutSeconds -InfoToStderr:$Json
 $showProgress = (-not $Json) -and (-not ($Short -and $Command -eq 'status')) -and (-not [Console]::IsOutputRedirected) -and ($Command -notin 'help', 'guide', 'profiles')
 Set-PimProgressOptions -Enabled $showProgress -Activity "pim $Command"
@@ -510,6 +517,7 @@ try {
             else { (Get-PimConfig -Profile $Profile).name })
             for ($idx = 0; $idx -lt $profileNames.Count; $idx++) {
                 $p = $profileNames[$idx]
+                $script:LastProfileName = $p
                 Set-PimProgressProfile -ProfileName $p -Index $idx -Count $profileNames.Count
                 try { $results.Add((Invoke-ProfileCommand -ProfileName $p)) }
                 catch {
@@ -521,7 +529,7 @@ try {
     }
 }
 catch {
-    $results.Add((New-ErrorResult $_ $Profile))
+    $results.Add((New-ErrorResult $_ $(if ($Profile) { $Profile } else { $script:LastProfileName })))
 }
 finally {
     Complete-PimProgress
